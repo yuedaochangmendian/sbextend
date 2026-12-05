@@ -14,4 +14,7 @@ const (
 	// 实现在 transport/v2rayxhttp 包，通过 init() 注册到 v2ray 插件 registry，
 	// 由 build tag with_xhttp 控制是否编入。
 	V2RayTransportTypeXHTTP = "xhttp"
+	V2RayTransportTypeKCP   = "mkcp"
+	// V2RayTransportTypeKCPAlias is accepted as an alias of V2RayTransportTypeKCP.
+	V2RayTransportTypeKCPAlias = "kcp"
 )
