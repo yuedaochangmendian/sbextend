@@ -125,6 +125,7 @@ func (c *Client) readLoop(ctx context.Context, conn N.PacketConn, reader *kcpPac
 	for {
 		select {
 		case <-ctx.Done():
+			kcpConn.Close()
 			return
 		default:
 		}
@@ -133,6 +134,9 @@ func (c *Client) readLoop(ctx context.Context, conn N.PacketConn, reader *kcpPac
 		_, err := conn.ReadPacket(buffer)
 		if err != nil {
 			buffer.Release()
+			// Close on read failure so a dead UDP path cannot leave the kcp
+			// connection hanging forever.
+			kcpConn.Close()
 			return
 		}
 

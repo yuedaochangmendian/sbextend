@@ -89,7 +89,10 @@ func (s *Server) ServePacket(listener net.PacketConn) error {
 			return err
 		}
 
-		go s.handlePacket(buffer[:n], remoteAddr)
+		// Each packet gets its own copy: ReadFrom reuses `buffer`, so a goroutine
+		// holding buffer[:n] would race with the next read overwriting it.
+		packet := append([]byte(nil), buffer[:n]...)
+		go s.handlePacket(packet, remoteAddr)
 	}
 }
 
@@ -142,7 +145,14 @@ func (s *Server) handlePacket(data []byte, remoteAddr net.Addr) {
 		}
 
 		kcpConn := NewConnection(meta, writer, writer, s.config)
-		s.sessions.Store(connID, kcpConn)
+
+		// Only one goroutine may create the session; losers feed the winner and
+		// drop their duplicate connection (avoids duplicate handlers and leaks).
+		if existing, loaded := s.sessions.LoadOrStore(connID, kcpConn); loaded {
+			kcpConn.Close()
+			existing.(*Connection).Input(segments)
+			return
+		}
 
 		var netConn net.Conn = kcpConn
 		if s.tlsConfig != nil {
