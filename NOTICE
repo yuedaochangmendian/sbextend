@@ -1,0 +1,53 @@
+NOTICE
+======
+flrone-sing-box is a fork of throneproj/sing-box (itself a fork of
+SagerNet/sing-box, GPL-3.0-or-later). This fork ports and adapts third-party
+code. This file records provenance, licenses and our modifications. It does NOT
+claim any affiliation with or endorsement by the upstream projects.
+
+1. sing-box / Throne
+   - github.com/sagernet/sing-box (GPL-3.0-or-later) and
+     github.com/throneproj/sing-box @ 75157d58 (alpha.16): base kernel, including
+     Throne's common/systemdns and protocol/warpmasque.
+
+2. MiChongs fork (VLESS encryption, REALITY extensions, XHTTP)
+   - github.com/MiChongs/sing-box, branch xiaobaf14g-testing. Ported into:
+     protocol/vless/encryption/* (byte-identical), common/tls/reality_client.go
+     and reality_server.go (adapted), transport/v2rayxhttp/*.
+   - github.com/MiChongs/utls (uTLS fork with REALITY extensions), used via replace.
+   - License: GPL-3.0-or-later.
+
+3. XTLS / Xray-core
+   - VLESS Encryption (mlkem768x25519plus) and REALITY are wire-compatible with
+     XTLS/Xray-core (https://github.com/XTLS/Xray-core), MPL-2.0; the ported code
+     is derivative of Xray-core and remains available in this repository.
+   - github.com/XTLS/REALITY - MPL-2.0.
+
+4. XHTTP / mKCP / juicity / v2raykcp
+   - transport/v2rayxhttp, transport/v2raykcp, protocol/juicity, transport/juicity
+     ported from github.com/yuedaochangmendian/sing-box-ext (v1.15.0-ext.12) and
+     MiChongs; XHTTP derives from XTLS/Xray-core, mKCP from KCP.
+   - github.com/xtaci/kcp-go/v5 (MIT) where used.
+
+5. Other modules used through the Go module graph: github.com/gofrs/uuid/v5
+   (Apache-2.0), github.com/cloudflare/circl (BSD-3-Clause), github.com/stretchr/testify
+   (MIT), github.com/sagernet/sing-vmess (GPL-3.0-or-later).
+
+Modifications
+-------------
+- REALITY: added key_share/mldsa65_seed/mldsa65_verify/version/fallback and
+  server_names/reject_unknown_sni; adapted to throneproj alpha.16 common/tls
+  (newUTLSClient signature, RootCAs/Time in verifier; fallback qos parser copied
+  locally as parseRealityFallbackBandwidth). Robustness: crypto/rand error checks,
+  math.IsNaN/IsInf and bounds validation for fallback qos/max_conn.
+- VLESS Encryption: byte-identical port; robustness: crypto/rand error checks,
+  padding range non-negative/bounded validation, Vision registry test guard.
+- No wire-format changes: on-the-wire formats are identical to MiChongs.
+
+Compatibility notes (alpha.16 vs MiChongs TLS options)
+------------------------------------------------------
+- This fork does NOT carry MiChongs option/tls.go fields PTLS(phantom), Outbound
+  CertificateServerName and CertificatePinSHA256; it adds TLSTricks.
+- common/tls/reality_compat.go verificationServerName() returns serverName (no
+  separate certificate_server_name). Config files relying on those MiChongs fields
+  are rejected or behave differently; REALITY/Encryption wire behavior is unaffected.

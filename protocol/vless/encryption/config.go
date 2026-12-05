@@ -1,3 +1,10 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Ported from MiChongs/sing-box (branch xiaobaf14g-testing,
+// https://github.com/MiChongs/sing-box); VLESS Encryption (mlkem768x25519plus)
+// is wire-compatible with and derived from XTLS/Xray-core
+// (https://github.com/XTLS/Xray-core, MPL-2.0). See the repository NOTICE.
+
 package encryption
 
 import (

@@ -1,5 +1,12 @@
 //go:build with_utls
 
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Ported from MiChongs/sing-box (branch xiaobaf14g-testing,
+// https://github.com/MiChongs/sing-box), derived in part from XTLS REALITY
+// (https://github.com/XTLS/REALITY, MPL-2.0). Adapted to throneproj/sing-box
+// alpha.16. See the repository NOTICE for provenance, licenses and modifications.
+
 package tls
 
 import (
@@ -9,6 +16,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"strconv"
 	"strings"
@@ -363,7 +371,8 @@ func parseRealityMldsa65Seed(seed string) (*mldsa65.PrivateKey, error) {
 // qos 为每个方向的带宽上限（默认 20kb/s）；max_conn 为每秒允许回落的新连接数（默认 10，
 // 支持 "10"、"10/s"、"600/m"、"3600/h"）；timeout 为回落链路的空闲超时（默认 30s）。
 func newRealityFallbackOptions(options *option.InboundRealityFallbackOptions) (*utls.RealityFallbackOptions, error) {
-	isUnixSocket := strings.HasPrefix(options.Server, "/") || strings.HasPrefix(options.Server, "unix:")
+	isUnixSocket := strings.HasPrefix(options.Server, "/") || strings.HasPrefix(options.Server, "unix:") ||
+		(len(options.Server) >= 3 && options.Server[1] == ':' && (options.Server[2] == '\\' || options.Server[2] == '/'))
 	if options.Server != "" && !isUnixSocket && options.ServerPort == 0 {
 		return nil, E.New("reality fallback: server_port is required when server is specified")
 	}
@@ -442,8 +451,14 @@ func parseRealityFallbackBandwidth(s string) (int64, error) {
 	if err != nil {
 		return 0, fmt.Errorf("invalid bandwidth format: %s", s)
 	}
+	if math.IsNaN(val) || math.IsInf(val, 0) {
+		return 0, fmt.Errorf("invalid (non-finite) bandwidth: %s", s)
+	}
 	if val <= 0 {
 		return 0, nil
+	}
+	if val > 1e15 {
+		return 0, fmt.Errorf("bandwidth too large: %s", s)
 	}
 	return int64(val * float64(multiplier)), nil
 }
@@ -467,8 +482,14 @@ func parseRealityFallbackRate(rate string) (float64, error) {
 	if err != nil {
 		return 0, err
 	}
+	if math.IsNaN(count) || math.IsInf(count, 0) {
+		return 0, E.New("invalid (non-finite) rate: ", rate)
+	}
 	if count < 0 {
 		return 0, E.New("negative rate: ", rate)
+	}
+	if count/interval > 1e9 {
+		return 0, E.New("rate too large: ", rate)
 	}
 	return count / interval, nil
 }

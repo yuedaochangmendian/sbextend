@@ -1,3 +1,10 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Ported from MiChongs/sing-box (branch xiaobaf14g-testing,
+// https://github.com/MiChongs/sing-box); VLESS Encryption (mlkem768x25519plus)
+// is wire-compatible with and derived from XTLS/Xray-core
+// (https://github.com/XTLS/Xray-core, MPL-2.0). See the repository NOTICE.
+
 package encryption
 
 import (
@@ -226,7 +233,9 @@ func (i *ServerInstance) Handshake(conn net.Conn) (*CommonConn, error) {
 		if s == nil {
 			noises := make([]byte, randBetween(1279, 2279)) // matches 1-RTT's server hello length for "random", though it is not important, just for example
 			for {
-				rand.Read(noises)
+				if _, err = rand.Read(noises); err != nil {
+					return nil, err
+				}
 				if _, err = decodeHeader(noises); err != nil {
 					break
 				}
@@ -239,7 +248,9 @@ func (i *ServerInstance) Handshake(conn net.Conn) (*CommonConn, error) {
 		}
 		c.unitedKey = append(s.pfsKey, nfsKey...) // the same nfsKey links the upload & download (prevents server -> client's another request)
 		c.preWrite = make([]byte, 16)
-		rand.Read(c.preWrite) // always trust yourself, not the client (also prevents being parsed as TLS thus causing false interruption for "native" and "xorpub")
+		if _, err = rand.Read(c.preWrite); err != nil { // always trust yourself, not the client (also prevents being parsed as TLS thus causing false interruption for "native" and "xorpub")
+			return nil, err
+		}
 		c.aead = newAEAD(c.preWrite, c.unitedKey, c.useAES)
 		c.peerAEAD = newAEAD(encryptedTicket, c.unitedKey, c.useAES) // unchangeable ctx (prevents server -> server), and different ctx length for upload / download (prevents client -> client)
 		if i.xorMode == 2 {
@@ -269,7 +280,10 @@ func (i *ServerInstance) Handshake(conn net.Conn) (*CommonConn, error) {
 	if err != nil {
 		return nil, err
 	}
-	x25519SKey, _ := ecdh.X25519().GenerateKey(rand.Reader)
+	x25519SKey, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, err
+	}
 	x25519Key, err := x25519SKey.ECDH(peerX25519PKey)
 	if err != nil {
 		return nil, err
@@ -283,7 +297,9 @@ func (i *ServerInstance) Handshake(conn net.Conn) (*CommonConn, error) {
 	c.peerAEAD = newAEAD(encryptedPfsPublicKey[:mlkem.EncapsulationKeySize768+32], c.unitedKey, c.useAES)
 
 	var ticket [16]byte
-	rand.Read(ticket[:])
+	if _, err = rand.Read(ticket[:]); err != nil {
+		return nil, err
+	}
 	var seconds int64
 	if i.secondsTo == 0 {
 		seconds = i.secondsFrom * randBetween(50, 100) / 100

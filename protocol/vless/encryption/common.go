@@ -1,3 +1,10 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Ported from MiChongs/sing-box (branch xiaobaf14g-testing,
+// https://github.com/MiChongs/sing-box); VLESS Encryption (mlkem768x25519plus)
+// is wire-compatible with and derived from XTLS/Xray-core
+// (https://github.com/XTLS/Xray-core, MPL-2.0). See the repository NOTICE.
+
 // Package encryption implements VLESS Encryption (mlkem768x25519plus), the
 // post-quantum layer between the transport and the VLESS header introduced by
 // Xray-core. It is wire compatible with Xray-core's proxy/vless/encryption.
@@ -271,6 +278,12 @@ func parsePadding(padding string, paddingLens, paddingGaps *[][3]int) error {
 			}
 			y[j] = value
 		}
+		if y[0] < 0 || y[1] < 0 || y[2] < 0 {
+			return E.New("padding length/gap must be non-negative: ", s)
+		}
+		if y[1] > 65553 || y[2] > 65553 {
+			return E.New("padding length/gap too large: ", s)
+		}
 		if i == 0 && (y[0] < 100 || y[1] < 18+17 || y[2] < 18+17) {
 			return E.New("first padding length must not be smaller than 35")
 		}
@@ -318,6 +331,10 @@ func randBetween(from int64, to int64) int64 {
 	if from > to {
 		from, to = to, from
 	}
-	bigInt, _ := rand.Int(rand.Reader, big.NewInt(to-from))
+	bigInt, err := rand.Int(rand.Reader, big.NewInt(to-from))
+	if err != nil {
+		// RNG failure: fall back to the lower bound rather than panicking.
+		return from
+	}
 	return from + bigInt.Int64()
 }

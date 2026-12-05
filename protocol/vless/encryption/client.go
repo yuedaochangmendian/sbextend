@@ -1,3 +1,10 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Ported from MiChongs/sing-box (branch xiaobaf14g-testing,
+// https://github.com/MiChongs/sing-box); VLESS Encryption (mlkem768x25519plus)
+// is wire-compatible with and derived from XTLS/Xray-core
+// (https://github.com/XTLS/Xray-core, MPL-2.0). See the repository NOTICE.
+
 package encryption
 
 import (
@@ -81,7 +88,9 @@ func (i *ClientInstance) Handshake(conn net.Conn) (*CommonConn, error) {
 	clientHello := make([]byte, ivAndRelaysLength+pfsKeyExchangeLength+paddingLength)
 
 	iv := clientHello[:16]
-	rand.Read(iv)
+	if _, err := rand.Read(iv); err != nil {
+		return nil, err
+	}
 	relays := clientHello[16:ivAndRelaysLength]
 	var nfsKey []byte
 	var lastCTR cipher.Stream
@@ -89,9 +98,11 @@ func (i *ClientInstance) Handshake(conn net.Conn) (*CommonConn, error) {
 		index := 32
 		switch k := k.(type) {
 		case *ecdh.PublicKey:
-			privateKey, _ := ecdh.X25519().GenerateKey(rand.Reader)
+			privateKey, err := ecdh.X25519().GenerateKey(rand.Reader)
+			if err != nil {
+				return nil, err
+			}
 			copy(relays, privateKey.PublicKey().Bytes())
-			var err error
 			nfsKey, err = privateKey.ECDH(k)
 			if err != nil {
 				return nil, err
@@ -137,8 +148,14 @@ func (i *ClientInstance) Handshake(conn net.Conn) (*CommonConn, error) {
 
 	pfsKeyExchange := clientHello[ivAndRelaysLength : ivAndRelaysLength+pfsKeyExchangeLength]
 	nfsAEAD.Seal(pfsKeyExchange[:0], nil, encodeLength(pfsKeyExchangeLength-18), nil)
-	mlkem768DKey, _ := mlkem.GenerateKey768()
-	x25519SKey, _ := ecdh.X25519().GenerateKey(rand.Reader)
+	mlkem768DKey, err := mlkem.GenerateKey768()
+	if err != nil {
+		return nil, err
+	}
+	x25519SKey, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, err
+	}
 	pfsPublicKey := append(mlkem768DKey.EncapsulationKey().Bytes(), x25519SKey.PublicKey().Bytes()...)
 	nfsAEAD.Seal(pfsKeyExchange[:18], nil, pfsPublicKey, nil)
 
@@ -161,7 +178,7 @@ func (i *ClientInstance) Handshake(conn net.Conn) (*CommonConn, error) {
 	}
 
 	encryptedPfsPublicKey := make([]byte, mlkem.CiphertextSize768+32+16)
-	_, err := io.ReadFull(conn, encryptedPfsPublicKey)
+	_, err = io.ReadFull(conn, encryptedPfsPublicKey)
 	if err != nil {
 		return nil, err
 	}
