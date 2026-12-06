@@ -191,9 +191,19 @@ func NewConnection(meta ConnMetadata, writer PacketWriter, closer io.Closer, con
 		isTerminated,
 		conn.updateTask,
 	)
-	conn.pingUpdater.WakeUp()
 
 	return conn
+}
+
+// Start begins the keepalive state machine. A caller must invoke it only after
+// the connection is registered with its transport: a connection that loses a
+// registration race must never run it, or it would send CommandTerminate and
+// tear down the winner's session.
+func (c *Connection) Start() {
+	if c == nil {
+		return
+	}
+	c.pingUpdater.WakeUp()
 }
 
 func (c *Connection) Elapsed() uint32 {

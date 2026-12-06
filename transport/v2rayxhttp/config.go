@@ -28,10 +28,10 @@ func newRange(r option.XHTTPRange) rangeConfig {
 
 // rand 返回 [From, To] 内的随机值 (Xray crypto.RandBetween)。
 func (r rangeConfig) rand() int32 {
-	if r.To <= r.From {
-		return r.From
-	}
-	return r.From + rand.Int32N(r.To-r.From+1)
+	// Session IDs and padding lengths are observable on the wire and are used
+	// for security-sensitive identifier/timing choices, so draw them from
+	// crypto/rand (math/rand remains only for non-security host selection).
+	return cryptoRandInt32(r.From, r.To)
 }
 
 // predefinedSessionIDTables 对应 Xray splithttp.PredefinedTable。
@@ -373,7 +373,7 @@ func (c *config) generateSessionID() string {
 	if c.sessionIDTable != "" && length > 0 {
 		id := make([]byte, length)
 		for i := range id {
-			id[i] = c.sessionIDTable[rand.IntN(len(c.sessionIDTable))]
+			id[i] = c.sessionIDTable[cryptoRandInt32(0, int32(len(c.sessionIDTable))-1)]
 		}
 		return string(id)
 	}

@@ -29,6 +29,23 @@ type serverSession struct {
 	nfsKeys sync.Map
 }
 
+// max0RTTSessions bounds the number of 0-RTT tickets/sessions kept by one
+// server. Tickets are issued before VLESS UUID authentication, so without a
+// cap an unauthenticated flood could pin memory for the entire ticket window.
+const max0RTTSessions = 4096
+
+// storeSessionLocked records a 0-RTT ticket and evicts the oldest ticket once
+// max0RTTSessions is reached. The caller must hold i.access.
+func (i *ServerInstance) storeSessionLocked(ticket [16]byte, session *serverSession) {
+	i.tickets = append(i.tickets, ticket)
+	i.sessions[ticket] = session
+	for len(i.tickets) > max0RTTSessions {
+		oldest := i.tickets[0]
+		i.tickets = i.tickets[1:]
+		delete(i.sessions, oldest)
+	}
+}
+
 // ServerInstance holds the server configuration and the 0-RTT sessions issued
 // to clients.
 type ServerInstance struct {
@@ -114,12 +131,20 @@ func (i *ServerInstance) cleanSessions() {
 		delete(i.lasts, minute)
 		delete(i.lasts, minute-1) // for insurance
 		if last != [16]byte{} {
+			// The watermark ticket may already have been evicted by the 0-RTT cap;
+			// in that case every remaining ticket is newer than it, so keep them.
+			lastIndex := -1
 			for j, ticket := range i.tickets {
-				delete(i.sessions, ticket)
 				if ticket == last {
-					i.tickets = i.tickets[j+1:]
+					lastIndex = j
 					break
 				}
+			}
+			if lastIndex >= 0 {
+				for _, ticket := range i.tickets[:lastIndex+1] {
+					delete(i.sessions, ticket)
+				}
+				i.tickets = i.tickets[lastIndex+1:]
 			}
 		}
 		i.access.Unlock()
@@ -310,8 +335,7 @@ func (i *ServerInstance) Handshake(conn net.Conn) (*CommonConn, error) {
 	if seconds > 0 {
 		i.access.Lock()
 		i.lasts[(time.Now().Unix()+max(i.secondsFrom, i.secondsTo))/60+2] = ticket
-		i.tickets = append(i.tickets, ticket)
-		i.sessions[ticket] = &serverSession{pfsKey: pfsKey}
+		i.storeSessionLocked(ticket, &serverSession{pfsKey: pfsKey})
 		i.access.Unlock()
 		i.cleanOnce.Do(func() {
 			go i.cleanSessions()

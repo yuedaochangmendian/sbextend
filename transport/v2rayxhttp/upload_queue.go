@@ -7,6 +7,7 @@ package v2rayxhttp
 
 import (
 	"container/heap"
+	"context"
 	"io"
 	"sync"
 	"sync/atomic"
@@ -47,7 +48,7 @@ func (q *uploadQueue) isClosed() bool {
 	}
 }
 
-func (q *uploadQueue) push(p packet) error {
+func (q *uploadQueue) push(ctx context.Context, p packet) error {
 	if q.reader.Load() != nil || (p.reader != nil && !q.reader.CompareAndSwap(nil, p.reader)) {
 		return E.New("xhttp: upload reader already exists")
 	}
@@ -59,6 +60,9 @@ func (q *uploadQueue) push(p packet) error {
 		return nil
 	case <-q.closed:
 		return E.New("xhttp: packet queue closed")
+	case <-ctx.Done():
+		// A stalled or absent GET must not pin this POST handler forever.
+		return E.Cause(ctx.Err(), "xhttp: packet queue push canceled")
 	}
 }
 

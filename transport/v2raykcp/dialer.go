@@ -114,6 +114,7 @@ func (c *Client) createConnection(ctx context.Context, conn N.PacketConn, remote
 
 	// Create KCP connection
 	kcpConn := NewConnection(meta, writer, conn, c.config)
+	kcpConn.Start()
 
 	// Start reading goroutine
 	go c.readLoop(ctx, conn, reader, kcpConn)

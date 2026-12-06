@@ -55,11 +55,18 @@ type Server struct {
 	h3Server   io.Closer
 	isH3       bool
 
-	hosts         []string
-	path          string
-	sessionAccess sync.Mutex
-	sessions      sync.Map // sessionId → *httpSession
-	localAddr     atomic.Pointer[net.Addr]
+	hosts          []string
+	path           string
+	sessionAccess  sync.Mutex
+	sessions       sync.Map // sessionId → *httpSession
+	sourceSessions sync.Map // source address → *atomic.Int64
+	sessionCount   atomic.Int64
+	localAddr      atomic.Pointer[net.Addr]
+
+	// Sessions are created from a client-chosen ID before any authentication,
+	// so both the global and the per-source counts are capped.
+	maxSessions          int64
+	maxSessionsPerSource int64
 }
 
 type httpSession struct {
@@ -67,6 +74,8 @@ type httpSession struct {
 	// GET 下行到达之前 session 可能被超时回收；下行到达之后 session 与 GET 同生命周期。
 	isFullyConnected chan struct{}
 	connectOnce      sync.Once
+	source           string
+	releaseOnce      sync.Once
 }
 
 func (s *httpSession) markFullyConnected() {
@@ -88,14 +97,16 @@ func NewServer(
 		return nil, E.New("xhttp: download_settings is a client-only option")
 	}
 	server := &Server{
-		ctx:       ctx,
-		logger:    logger,
-		cfg:       cfg,
-		tlsConfig: tlsConfig,
-		handler:   handler,
-		hosts:     cfg.hosts,
-		path:      cfg.path,
-		h2Server:  &http2.Server{},
+		ctx:                  ctx,
+		logger:               logger,
+		cfg:                  cfg,
+		tlsConfig:            tlsConfig,
+		handler:              handler,
+		hosts:                cfg.hosts,
+		path:                 cfg.path,
+		h2Server:             &http2.Server{},
+		maxSessions:          defaultMaxSessions,
+		maxSessionsPerSource: defaultMaxSessionsPerSource,
 	}
 	if tlsConfig != nil {
 		nextProtos := tlsConfig.NextProtos()
@@ -161,7 +172,12 @@ func (s *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 
 	var session *httpSession
 	if sessionId != "" {
-		session = s.upsertSession(sessionId)
+		session = s.upsertSession(sessionId, sHttp.SourceAddress(request))
+		if session == nil {
+			s.logger.DebugContext(ctx, "xhttp: session limit reached, rejecting request")
+			writer.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
 	}
 
 	isUplinkRequest := request.Method != http.MethodGet || seqStr != ""
@@ -189,7 +205,7 @@ func (s *Server) handleStreamUp(writer http.ResponseWriter, request *http.Reques
 	}
 	enableFullDuplex(writer, request)
 	httpSC := newHTTPServerConn(request.Body, writer)
-	err := session.uploadQueue.push(packet{reader: httpSC})
+	err := session.uploadQueue.push(ctx, packet{reader: httpSC})
 	if err != nil {
 		s.logger.DebugContext(ctx, E.Cause(err, "xhttp: failed to upload (push reader)"))
 		writer.WriteHeader(http.StatusConflict)
@@ -308,7 +324,7 @@ func (s *Server) handlePacketUp(writer http.ResponseWriter, request *http.Reques
 		writer.WriteHeader(http.StatusInternalServerError)
 		return
 	}
-	err = session.uploadQueue.push(packet{payload: payload, seq: seq})
+	err = session.uploadQueue.push(ctx, packet{payload: payload, seq: seq})
 	if err != nil {
 		s.logger.DebugContext(ctx, E.Cause(err, "xhttp: failed to upload (push payload)"))
 		writer.WriteHeader(http.StatusInternalServerError)
@@ -338,7 +354,7 @@ func (s *Server) handleDownlink(writer http.ResponseWriter, request *http.Reques
 	if session != nil {
 		// GET 到达后 session 与该请求同生命周期，关闭超时回收，结束时在 defer 里删除。
 		session.markFullyConnected()
-		defer s.sessions.Delete(sessionId)
+		defer s.deleteSession(sessionId, session)
 	}
 	if session == nil {
 		// stream-one 在 HTTP/1.1 上需要边读请求体边写响应。
@@ -409,7 +425,7 @@ func enableFullDuplex(writer http.ResponseWriter, request *http.Request) {
 	}
 }
 
-func (s *Server) upsertSession(sessionId string) *httpSession {
+func (s *Server) upsertSession(sessionId string, source M.Socksaddr) *httpSession {
 	// fast path
 	if currentSession, loaded := s.sessions.Load(sessionId); loaded {
 		return currentSession.(*httpSession)
@@ -420,9 +436,27 @@ func (s *Server) upsertSession(sessionId string) *httpSession {
 	if currentSession, loaded := s.sessions.Load(sessionId); loaded {
 		return currentSession.(*httpSession)
 	}
+	if s.sessionCount.Load() >= s.sessionLimit() {
+		return nil
+	}
+	sourceKey := source.AddrString()
+	value, loaded := s.sourceSessions.Load(sourceKey)
+	var sourceCount *atomic.Int64
+	if loaded {
+		sourceCount = value.(*atomic.Int64)
+		if sourceCount.Load() >= s.sourceSessionLimit() {
+			return nil
+		}
+	} else {
+		sourceCount = new(atomic.Int64)
+		s.sourceSessions.Store(sourceKey, sourceCount)
+	}
+	s.sessionCount.Add(1)
+	sourceCount.Add(1)
 	session := &httpSession{
 		uploadQueue:      newUploadQueue(s.cfg.scMaxBufferedPosts),
 		isFullyConnected: make(chan struct{}),
+		source:           sourceKey,
 	}
 	s.sessions.Store(sessionId, session)
 	go func() {
@@ -430,12 +464,43 @@ func (s *Server) upsertSession(sessionId string) *httpSession {
 		defer timer.Stop()
 		select {
 		case <-timer.C:
-			s.sessions.Delete(sessionId)
+			s.deleteSession(sessionId, session)
 			session.uploadQueue.Close()
 		case <-session.isFullyConnected:
 		}
 	}()
 	return session
+}
+
+func (s *Server) sessionLimit() int64 {
+	if s.maxSessions > 0 {
+		return s.maxSessions
+	}
+	return defaultMaxSessions
+}
+
+func (s *Server) sourceSessionLimit() int64 {
+	if s.maxSessionsPerSource > 0 {
+		return s.maxSessionsPerSource
+	}
+	return defaultMaxSessionsPerSource
+}
+
+// deleteSession releases the global and per-source quota of a session exactly
+// once, even when the reaper and the downlink handler race.
+func (s *Server) deleteSession(sessionId string, session *httpSession) {
+	session.releaseOnce.Do(func() {
+		s.sessionAccess.Lock()
+		defer s.sessionAccess.Unlock()
+		s.sessions.CompareAndDelete(sessionId, session)
+		s.sessionCount.Add(-1)
+		if value, loaded := s.sourceSessions.Load(session.source); loaded {
+			sourceCount := value.(*atomic.Int64)
+			if sourceCount.Add(-1) <= 0 {
+				s.sourceSessions.CompareAndDelete(session.source, sourceCount)
+			}
+		}
+	})
 }
 
 // isValidHTTPHost 对应 Xray internet.IsValidHTTPHost (忽略请求里的端口)，支持多个 host。
@@ -502,8 +567,9 @@ func (s *Server) Close() error {
 	s.h3Access.Unlock()
 	err := common.Close(common.PtrOrNil(s.httpServer), h3Server)
 	s.sessions.Range(func(key, value any) bool {
-		value.(*httpSession).uploadQueue.Close()
-		s.sessions.Delete(key)
+		session := value.(*httpSession)
+		session.uploadQueue.Close()
+		s.deleteSession(key.(string), session)
 		return true
 	})
 	return err

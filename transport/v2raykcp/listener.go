@@ -6,6 +6,8 @@ import (
 	"crypto/rand"
 	"net"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/tls"
@@ -30,6 +32,14 @@ type Server struct {
 	sessions   sync.Map // map[ConnectionID]*Connection
 	security   cipher.AEAD
 	headerSize int
+
+	// Bounds on unauthenticated work: every datagram is attacker-controlled,
+	// so goroutines, TLS handshakes and sessions all need a hard cap.
+	sessionCount   atomic.Int64
+	maxSessions    int64
+	packetSlots    chan struct{}
+	handshakeSlots chan struct{}
+	lastLimitLog   atomic.Int64
 }
 
 type ConnectionID struct {
@@ -37,6 +47,17 @@ type ConnectionID struct {
 	Port   uint16
 	Conv   uint16
 }
+
+const (
+	// defaultMaxSessions bounds live KCP sessions (each holds two updater
+	// goroutines) so an unauthenticated datagram flood cannot grow the map.
+	defaultMaxSessions = 1024
+	// defaultMaxHandshakes bounds concurrent TLS handshakes; a handshake can
+	// take seconds and must not be started for every spoofed source.
+	defaultMaxHandshakes = 64
+	// defaultMaxPacketWorkers bounds per-datagram handler goroutines.
+	defaultMaxPacketWorkers = 256
+)
 
 func NewServer(
 	ctx context.Context,
@@ -52,13 +73,16 @@ func NewServer(
 	}
 
 	return &Server{
-		ctx:        ctx,
-		logger:     logger,
-		config:     config,
-		tlsConfig:  tlsConfig,
-		handler:    handler,
-		security:   security,
-		headerSize: HeaderSize(config.GetHeaderType()),
+		ctx:            ctx,
+		logger:         logger,
+		config:         config,
+		tlsConfig:      tlsConfig,
+		handler:        handler,
+		security:       security,
+		headerSize:     HeaderSize(config.GetHeaderType()),
+		maxSessions:    defaultMaxSessions,
+		packetSlots:    make(chan struct{}, defaultMaxPacketWorkers),
+		handshakeSlots: make(chan struct{}, defaultMaxHandshakes),
 	}, nil
 }
 
@@ -78,6 +102,9 @@ func (s *Server) ServePacket(listener net.PacketConn) error {
 
 	s.listener = udpConn
 	s.logger.Info("KCP server started")
+	if s.packetSlots == nil {
+		s.packetSlots = make(chan struct{}, defaultMaxPacketWorkers)
+	}
 
 	buffer := make([]byte, 2048)
 	for {
@@ -92,7 +119,16 @@ func (s *Server) ServePacket(listener net.PacketConn) error {
 		// Each packet gets its own copy: ReadFrom reuses `buffer`, so a goroutine
 		// holding buffer[:n] would race with the next read overwriting it.
 		packet := append([]byte(nil), buffer[:n]...)
-		go s.handlePacket(packet, remoteAddr)
+		// Bound the per-datagram goroutines without ever blocking the read loop.
+		select {
+		case s.packetSlots <- struct{}{}:
+			go func(packet []byte, remoteAddr net.Addr) {
+				defer func() { <-s.packetSlots }()
+				s.handlePacket(packet, remoteAddr)
+			}(packet, remoteAddr)
+		default:
+			s.logRateLimited("KCP server: too many concurrent packets, dropping datagram")
+		}
 	}
 }
 
@@ -123,56 +159,89 @@ func (s *Server) handlePacket(data []byte, remoteAddr net.Addr) {
 	}
 
 	value, exists := s.sessions.Load(connID)
-	if !exists {
-		if cmd == CommandTerminate {
-			return
-		}
-
-		// Create new connection
-		writer := &serverPacketWriter{
-			conn:       s.listener,
-			remoteAddr: udpAddr,
-			server:     s,
-			connID:     connID,
-			header:     s.config.GetPacketHeader(),
-			security:   s.security,
-		}
-
-		meta := ConnMetadata{
-			LocalAddr:    s.listener.LocalAddr(),
-			RemoteAddr:   udpAddr,
-			Conversation: conv,
-		}
-
-		kcpConn := NewConnection(meta, writer, writer, s.config)
-
-		// Only one goroutine may create the session; losers feed the winner and
-		// drop their duplicate connection (avoids duplicate handlers and leaks).
-		if existing, loaded := s.sessions.LoadOrStore(connID, kcpConn); loaded {
-			kcpConn.Close()
-			existing.(*Connection).Input(segments)
-			return
-		}
-
-		var netConn net.Conn = kcpConn
-		if s.tlsConfig != nil {
-			tlsConn, err := tls.ServerHandshake(s.ctx, kcpConn, s.tlsConfig)
-			if err != nil {
-				kcpConn.Close()
-				s.sessions.Delete(connID)
-				return
-			}
-			netConn = tlsConn
-		}
-
-		source := M.SocksaddrFromNet(remoteAddr)
-		go s.handler.NewConnectionEx(s.ctx, netConn, source, M.Socksaddr{}, nil)
-
-		kcpConn.Input(segments)
-	} else {
-		conn := value.(*Connection)
-		conn.Input(segments)
+	if exists {
+		value.(*Connection).Input(segments)
+		return
 	}
+
+	if cmd == CommandTerminate {
+		return
+	}
+
+	// Bound the number of live sessions: a spoofed unauthenticated datagram
+	// could otherwise create a full connection (two updater goroutines) each.
+	if !s.acquireSessionSlot() {
+		s.logRateLimited("KCP server: session limit reached, dropping new session")
+		return
+	}
+
+	// Create new connection
+	writer := &serverPacketWriter{
+		conn:       s.listener,
+		remoteAddr: udpAddr,
+		server:     s,
+		connID:     connID,
+		header:     s.config.GetPacketHeader(),
+		security:   s.security,
+	}
+
+	meta := ConnMetadata{
+		LocalAddr:    s.listener.LocalAddr(),
+		RemoteAddr:   udpAddr,
+		Conversation: conv,
+	}
+
+	kcpConn := NewConnection(meta, writer, writer, s.config)
+
+	// Only one goroutine may create the session; losers feed the winner and
+	// drop their duplicate connection (avoids duplicate handlers and leaks).
+	if existing, loaded := s.sessions.LoadOrStore(connID, kcpConn); loaded {
+		s.releaseSessionSlot()
+		// This connection was never registered: close it without starting its
+		// keepalive, or its ping updater would emit CommandTerminate and tear
+		// down the winner's healthy session.
+		kcpConn.Close()
+		existing.(*Connection).Input(segments)
+		return
+	}
+	writer.registered.Store(true)
+	writer.kcpConn = kcpConn
+
+	// Deliver the segments of this datagram before the TLS handshake starts:
+	// the handshake reads the ClientHello from this very connection, so a
+	// session created by the first datagram could otherwise not start its
+	// handshake until the client retransmits it.
+	kcpConn.Input(segments)
+	kcpConn.Start()
+
+	source := M.SocksaddrFromNet(remoteAddr)
+	if s.tlsConfig == nil {
+		go s.handler.NewConnectionEx(s.ctx, kcpConn, source, M.Socksaddr{}, nil)
+		return
+	}
+
+	// The handshake blocks reading the connection, so run it in its own
+	// goroutine; the packet handler must return and keep feeding the session.
+	select {
+	case s.handshakeSlots <- struct{}{}:
+	default:
+		s.logRateLimited("KCP server: too many pending TLS handshakes, dropping session")
+		writer.Close()
+		kcpConn.Close()
+		return
+	}
+	go func() {
+		tlsConn, err := tls.ServerHandshake(s.ctx, kcpConn, s.tlsConfig)
+		// Release the handshake slot before handing the connection over: some
+		// handlers process the whole connection synchronously.
+		<-s.handshakeSlots
+		if err != nil {
+			writer.Close()
+			kcpConn.Close()
+			return
+		}
+		s.handler.NewConnectionEx(s.ctx, tlsConn, source, M.Socksaddr{}, nil)
+	}()
 }
 
 func (s *Server) Close() error {
@@ -187,6 +256,35 @@ func (s *Server) Close() error {
 	return nil
 }
 
+func (s *Server) acquireSessionSlot() bool {
+	limit := s.maxSessions
+	if limit <= 0 {
+		limit = defaultMaxSessions
+	}
+	for {
+		current := s.sessionCount.Load()
+		if current >= limit {
+			return false
+		}
+		if s.sessionCount.CompareAndSwap(current, current+1) {
+			return true
+		}
+	}
+}
+
+func (s *Server) releaseSessionSlot() {
+	s.sessionCount.Add(-1)
+}
+
+// logRateLimited reports a dropped packet at most once per second: a flood
+// must not turn every rejected datagram into a log line.
+func (s *Server) logRateLimited(message string) {
+	now := time.Now().Unix()
+	if s.lastLimitLog.Swap(now) != now {
+		s.logger.Warn(message)
+	}
+}
+
 type serverPacketWriter struct {
 	conn       *net.UDPConn
 	remoteAddr *net.UDPAddr
@@ -194,6 +292,11 @@ type serverPacketWriter struct {
 	connID     ConnectionID
 	header     PacketHeader
 	security   cipher.AEAD
+
+	// registered is set only after this writer connection won LoadOrStore.
+	registered atomic.Bool
+	released   atomic.Bool
+	kcpConn    *Connection
 }
 
 func (w *serverPacketWriter) Overhead() int {
@@ -232,6 +335,12 @@ func (w *serverPacketWriter) Write(b []byte) (int, error) {
 }
 
 func (w *serverPacketWriter) Close() error {
-	w.server.sessions.Delete(w.connID)
+	if !w.registered.Load() || !w.released.CompareAndSwap(false, true) {
+		return nil
+	}
+	// Only delete the entry this writer stored: the loser of a registration
+	// race must never unregister the winner.
+	w.server.sessions.CompareAndDelete(w.connID, w.kcpConn)
+	w.server.releaseSessionSlot()
 	return nil
 }

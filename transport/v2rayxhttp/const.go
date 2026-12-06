@@ -36,6 +36,9 @@ const (
 	defaultServerMaxHeaderBytes = 8192
 	// session 在 GET 下行到达前的存活时间。
 	sessionReapTimeout = 30 * time.Second
+	// session 由客户端自选的 ID 创建且无认证，因此全局与单来源数量都要有上限。
+	defaultMaxSessions          = 8192
+	defaultMaxSessionsPerSource = 512
 	// 服务端读 header 超时 (Xray hub.go: 4s)。
 	serverReadHeaderTimeout = 4 * time.Second
 )
