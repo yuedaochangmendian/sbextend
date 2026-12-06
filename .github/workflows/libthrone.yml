@@ -1,0 +1,81 @@
+name: libthrone
+
+on:
+  push:
+    branches:
+      - oldstable
+      - stable
+      - testing
+      - unstable
+    paths:
+      - 'cmd/libthrone/**'
+      - 'Makefile'
+      - 'release/**'
+      - '.github/workflows/libthrone.yml'
+  pull_request:
+    branches:
+      - oldstable
+      - stable
+      - testing
+      - unstable
+    paths:
+      - 'cmd/libthrone/**'
+      - 'Makefile'
+      - 'release/**'
+      - '.github/workflows/libthrone.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build c-shared libthrone
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5
+        with:
+          fetch-depth: 1
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: 1.27.4
+          cache: false
+      - name: Cache Go modules
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/go/pkg/mod
+          key: go-mod-linux-${{ hashFiles('go.sum') }}
+          restore-keys: go-mod-linux-
+      - name: Build libthrone (c-shared)
+        run: make libthrone
+      - name: Verify generated C ABI
+        run: |
+          set -euxo pipefail
+          file build/libthrone.so
+          test -s build/libthrone.so
+          test -s build/libthrone.h
+          grep -Fq 'extern char* ThroneVersion(void);' build/libthrone.h
+          grep -Fq 'extern int ThroneKernelLinked(void);' build/libthrone.h
+          nm -D --defined-only build/libthrone.so | grep -E ' T (ThroneVersion|ThroneKernelLinked)$'
+          git check-ignore -q build/libthrone.so
+          git check-ignore -q build/libthrone.h
+          if git ls-files --error-unmatch build/libthrone.h > /dev/null 2>&1; then
+            echo 'generated header must not be tracked in git' >&2
+            exit 1
+          fi
+      - name: C ABI smoke test
+        run: |
+          set -euxo pipefail
+          gcc -Wall -Wextra -o build/libthrone_abi_smoke cmd/libthrone/testdata/abi_smoke.c -ldl
+          ./build/libthrone_abi_smoke build/libthrone.so
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: libthrone-linux-amd64
+          path: |
+            build/libthrone.so
+            build/libthrone.h
+          if-no-files-found: error

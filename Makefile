@@ -10,13 +10,25 @@ LDFLAGS_SHARED = $(shell cat release/LDFLAGS)
 PARAMS = -v -trimpath -ldflags "-X 'github.com/sagernet/sing-box/constant.Version=$(VERSION)' $(LDFLAGS_SHARED) -s -w -buildid="
 MAIN_PARAMS = $(PARAMS) -tags "$(TAGS)"
 MAIN = ./cmd/sing-box
+LIBTHRONE = ./cmd/libthrone
+LIBTHRONE_OUT ?= build/libthrone.so
+LIBTHRONE_PARAMS = -trimpath -tags "$(TAGS)" -ldflags "-X 'github.com/sagernet/sing-box/constant.Version=$(VERSION)' $(LDFLAGS_SHARED) -s -w -buildid="
 PREFIX ?= $(shell go env GOPATH)
 
-.PHONY: test release docs build schema
+.PHONY: test release docs build schema libthrone
 
 build:
 	export GOTOOLCHAIN=local && \
 	go build $(MAIN_PARAMS) $(MAIN)
+
+# C ABI probe of the whole kernel as a C shared library (cmd/libthrone, cgo-only).
+# Outputs $(LIBTHRONE_OUT) plus the generated header next to it; both live under
+# build/ (gitignored), so the generated header is never committed.
+# Requires a C compiler (CC or gcc/clang on PATH) and CGO_ENABLED=1.
+libthrone:
+	export GOTOOLCHAIN=local && \
+	mkdir -p $(dir $(LIBTHRONE_OUT)) && \
+	CGO_ENABLED=1 go build -buildmode=c-shared $(LIBTHRONE_PARAMS) -o $(LIBTHRONE_OUT) $(LIBTHRONE)
 
 race:
 	export GOTOOLCHAIN=local && \
