@@ -213,4 +213,4 @@ replace github.com/sagernet/sing => github.com/throneproj/sing v0.9.4-0.20261201
 
 replace github.com/sagernet/sing-openvpn => github.com/throneproj/sing-openvpn v0.1.1-0.20261125171531-a4fa5f58f661
 
-replace github.com/metacubex/utls => github.com/MiChongs/utls v0.0.0-20261204161730-77cc72a5b3e6
+replace github.com/metacubex/utls => github.com/yuedaochangmendian/utls v1.9.0-alpha.1-michongs.2

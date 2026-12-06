@@ -159,7 +159,9 @@ type V2RayKCPOptions struct {
 	ReadBufferSize   uint32 `json:"read_buffer_size,omitempty"`
 	WriteBufferSize  uint32 `json:"write_buffer_size,omitempty"`
 	HeaderType       string `json:"header_type,omitempty"`
-	Seed             string `json:"seed,omitempty"`
+	// Seed obfuscates mKCP packets (AES-128-GCM with a seed-derived key and a
+	// clear nonce). It is NOT encryption or authentication: see docs/kcp-security.md.
+	Seed string `json:"seed,omitempty"`
 }
 
 func (k *V2RayKCPOptions) GetMTU() uint32 {
