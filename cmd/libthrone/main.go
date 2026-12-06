@@ -11,14 +11,35 @@ package main
 import "C"
 
 import (
+	"sync"
+	"unsafe"
+
 	box "github.com/sagernet/sing-box"
 	boxconstant "github.com/sagernet/sing-box/constant"
 	_ "github.com/sagernet/sing-box/include"
 )
 
+var (
+	throneVersionAccess sync.Mutex
+	throneVersionBuffer *C.char
+)
+
+// ThroneVersion returns the kernel version as a NUL-terminated C string.
+//
+// The pointer refers to a process-wide static buffer owned by this library: the
+// caller must NOT free it, and it stays valid until the next ThroneVersion call
+// (which replaces it). This keeps the C side allocation-free and avoids the
+// per-call leak of returning a fresh C.CString with no documented deallocator.
+//
 //export ThroneVersion
 func ThroneVersion() *C.char {
-	return C.CString(boxconstant.Version)
+	throneVersionAccess.Lock()
+	defer throneVersionAccess.Unlock()
+	if throneVersionBuffer != nil {
+		C.free(unsafe.Pointer(throneVersionBuffer))
+	}
+	throneVersionBuffer = C.CString(boxconstant.Version)
+	return throneVersionBuffer
 }
 
 //export ThroneKernelLinked

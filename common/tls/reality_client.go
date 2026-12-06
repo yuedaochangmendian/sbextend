@@ -292,7 +292,9 @@ func (e *RealityClientConfig) prepareClientHello(conn net.Conn) (*utls.UConn, *r
 	binary.BigEndian.PutUint32(hello.SessionId[4:], uint32(nowTime.Unix()))
 	copy(hello.SessionId[8:], e.shortID[:])
 	if debug.Enabled {
-		fmt.Printf("REALITY hello.sessionId[:16]: %v\n", hello.SessionId[:16])
+		// Only the non-secret client version prefix is logged; the rest of the
+		// session ID carries key material derived from the REALITY auth key.
+		fmt.Printf("REALITY hello.sessionId[0:4]: %v\n", hello.SessionId[:4])
 	}
 	publicKey, err := ecdh.X25519().NewPublicKey(e.publicKey)
 	if err != nil {
@@ -326,8 +328,9 @@ func (e *RealityClientConfig) prepareClientHello(conn net.Conn) (*utls.UConn, *r
 	aesGcmCipher.Seal(hello.SessionId[:0], hello.Random[20:], hello.SessionId[:16], hello.Raw)
 	copy(hello.Raw[39:], hello.SessionId)
 	if debug.Enabled {
-		fmt.Printf("REALITY hello.sessionId: %v\n", hello.SessionId)
-		fmt.Printf("REALITY uConn.AuthKey: %v\n", authKey)
+		// Never print the auth key or the sealed session ID: either one lets an
+		// observer authenticate a REALITY handshake.
+		fmt.Printf("REALITY hello.sessionId[0:4]: %v\n", hello.SessionId[:4])
 	}
 	return uConn, verifier, nil
 }

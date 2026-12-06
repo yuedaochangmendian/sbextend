@@ -12,7 +12,7 @@ import (
 )
 
 type _V2RayTransportOptions struct {
-	Type               string                  `json:"type" enum:"http,ws,quic,grpc,httpupgrade,mkcp,kcp"`
+	Type               string                  `json:"type" enum:"http,ws,quic,grpc,httpupgrade,mkcp,kcp,xhttp"`
 	HTTPOptions        V2RayHTTPOptions        `json:"-"`
 	WebsocketOptions   V2RayWebsocketOptions   `json:"-"`
 	QUICOptions        V2RayQUICOptions        `json:"-"`
@@ -54,12 +54,17 @@ func (o V2RayTransportOptions) MarshalJSON() ([]byte, error) {
 	case "":
 		return nil, E.New("missing transport type")
 	default:
-		// Plugin transports (e.g. XHTTP) 的 options 存在 Extra 里
-		if _, ok := lookupV2RayTransportOptionFactory(o.Type); ok && o.Extra != nil {
-			v = o.Extra
-			break
+		// Plugin transports (e.g. XHTTP) 的 options 存在 Extra 里。构造函数可用
+		// 但 Extra 尚未分配 (options 由代码构造、配置降级后 parse→marshal) 时按
+		// 工厂补一个零值，保证 {"type": ...} 能正常往返，而不是报未知类型。
+		factory, loaded := lookupV2RayTransportOptionFactory(o.Type)
+		if !loaded {
+			return nil, E.New("unknown transport type: " + o.Type)
 		}
-		return nil, E.New("unknown transport type: " + o.Type)
+		v = o.Extra
+		if v == nil {
+			v = factory()
+		}
 	}
 	return badjson.MarshallObjects(_V2RayTransportOptions(o), v)
 }
@@ -108,6 +113,7 @@ func (o V2RayTransportOptions) DescribeSchema(builder schema.Builder) (*schema.N
 			{Value: C.V2RayTransportTypeHTTPUpgrade, StructType: reflect.TypeFor[V2RayHTTPUpgradeOptions]()},
 			{Value: C.V2RayTransportTypeKCP, StructType: reflect.TypeFor[V2RayKCPOptions]()},
 			{Value: C.V2RayTransportTypeKCPAlias, StructType: reflect.TypeFor[V2RayKCPOptions]()},
+			{Value: C.V2RayTransportTypeXHTTP, StructType: reflect.TypeFor[V2RayXHTTPOptions]()},
 		}, nil)
 	})
 }

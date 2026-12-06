@@ -151,12 +151,16 @@ func TestDuplicateSessionLoserDoesNotDestroyWinner(t *testing.T) {
 	meta := ConnMetadata{LocalAddr: udpConn.LocalAddr(), RemoteAddr: remoteAddr, Conversation: connID.Conv}
 
 	newWriter := func() *serverPacketWriter {
+		header, headerErr := server.config.GetPacketHeader()
+		if headerErr != nil {
+			t.Fatal(headerErr)
+		}
 		return &serverPacketWriter{
 			conn:       udpConn,
 			remoteAddr: remoteAddr,
 			server:     server,
 			connID:     connID,
-			header:     server.config.GetPacketHeader(),
+			header:     header,
 		}
 	}
 

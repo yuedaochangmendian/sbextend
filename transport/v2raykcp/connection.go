@@ -130,8 +130,11 @@ type ConnMetadata struct {
 
 // Connection represents a KCP connection
 type Connection struct {
-	meta             ConnMetadata
-	closer           io.Closer
+	meta   ConnMetadata
+	closer io.Closer
+	// deadlineAccess 保护 rd/wd：SetDeadline 由上层 goroutine 调用，而
+	// waitForDataInput/Output 在读写路径读取它们。
+	deadlineAccess   sync.RWMutex
 	rd               time.Time
 	wd               time.Time
 	since            int64
@@ -343,9 +346,10 @@ func (c *Connection) waitForDataInput() error {
 		}
 	}
 
+	readDeadline := c.readDeadline()
 	duration := time.Second * 16
-	if !c.rd.IsZero() {
-		duration = time.Until(c.rd)
+	if !readDeadline.IsZero() {
+		duration = time.Until(readDeadline)
 		if duration < 0 {
 			return ErrIOTimeout
 		}
@@ -355,7 +359,7 @@ func (c *Connection) waitForDataInput() error {
 	case <-c.dataInput:
 		return nil
 	case <-time.After(duration):
-		if !c.rd.IsZero() && c.rd.Before(time.Now()) {
+		if !readDeadline.IsZero() && readDeadline.Before(time.Now()) {
 			return ErrIOTimeout
 		}
 		return nil
@@ -398,9 +402,10 @@ func (c *Connection) waitForDataOutput() error {
 		}
 	}
 
+	writeDeadline := c.writeDeadline()
 	duration := time.Second * 16
-	if !c.wd.IsZero() {
-		duration = time.Until(c.wd)
+	if !writeDeadline.IsZero() {
+		duration = time.Until(writeDeadline)
 		if duration < 0 {
 			return ErrIOTimeout
 		}
@@ -410,7 +415,7 @@ func (c *Connection) waitForDataOutput() error {
 	case <-c.dataOutput:
 		return nil
 	case <-time.After(duration):
-		if !c.wd.IsZero() && c.wd.Before(time.Now()) {
+		if !writeDeadline.IsZero() && writeDeadline.Before(time.Now()) {
 			return ErrIOTimeout
 		}
 		return nil
@@ -546,10 +551,28 @@ func (c *Connection) SetDeadline(t time.Time) error {
 	return nil
 }
 
+// readDeadline returns a copy of the read deadline so callers do not race with
+// SetReadDeadline.
+func (c *Connection) readDeadline() time.Time {
+	c.deadlineAccess.RLock()
+	defer c.deadlineAccess.RUnlock()
+	return c.rd
+}
+
+// writeDeadline returns a copy of the write deadline so callers do not race with
+// SetWriteDeadline.
+func (c *Connection) writeDeadline() time.Time {
+	c.deadlineAccess.RLock()
+	defer c.deadlineAccess.RUnlock()
+	return c.wd
+}
+
 func (c *Connection) SetReadDeadline(t time.Time) error {
 	if c == nil {
 		return ErrClosedConnection
 	}
+	c.deadlineAccess.Lock()
+	defer c.deadlineAccess.Unlock()
 	c.rd = t
 	return nil
 }
@@ -558,6 +581,8 @@ func (c *Connection) SetWriteDeadline(t time.Time) error {
 	if c == nil {
 		return ErrClosedConnection
 	}
+	c.deadlineAccess.Lock()
+	defer c.deadlineAccess.Unlock()
 	c.wd = t
 	return nil
 }

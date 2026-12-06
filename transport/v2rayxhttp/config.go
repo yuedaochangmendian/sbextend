@@ -8,6 +8,7 @@ import (
 	"math/big"
 	"math/rand/v2"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/sagernet/sing-box/option"
@@ -67,6 +68,8 @@ type config struct {
 	// mode 为配置值 (空串规范化为 auto)；客户端在拨号时再解析 auto。
 	mode    string
 	headers http.Header
+	// allowedOrigins 是浏览器 dialer 的 CORS 白名单；空表示只允许同源。
+	allowedOrigins []string
 
 	xPaddingBytes     rangeConfig
 	xPaddingObfsMode  bool
@@ -110,6 +113,7 @@ func newConfig(options *option.V2RayXHTTPOptions) (*config, error) {
 	c := &config{
 		hosts:            append([]string(nil), options.Host...),
 		headers:          http.Header{},
+		allowedOrigins:   append([]string(nil), options.AllowedOrigins...),
 		xPaddingObfsMode: options.XPaddingObfsMode,
 		noGRPCHeader:     options.NoGRPCHeader,
 		noSSEHeader:      options.NoSSEHeader,
@@ -548,19 +552,27 @@ func (c *config) extractMetaFromRequest(request *http.Request, path string) (ses
 }
 
 func (c *config) writeResponseHeader(writer http.ResponseWriter, requestMethod string, requestHeader http.Header) {
-	// CORS headers for the browser dialer
-	if origin := requestHeader.Get("Origin"); origin == "" {
-		writer.Header().Set("Access-Control-Allow-Origin", "*")
-	} else {
-		// Chrome: the value of 'Access-Control-Allow-Origin' must not be the
-		// wildcard '*' when the request's credentials mode is 'include'.
-		writer.Header().Set("Access-Control-Allow-Origin", origin)
-	}
-	if c.sessionPlacement == PlacementCookie ||
+	// CORS headers for the browser dialer.
+	//
+	// Reflecting an arbitrary Origin while also allowing credentials would let
+	// any page that can reach the inbound read cross-origin responses, so the
+	// grant is limited to explicitly configured origins or, with no
+	// configuration, to same-origin requests. A configured "*" is never
+	// combined with credentials.
+	allowCredentials := c.sessionPlacement == PlacementCookie ||
 		c.seqPlacement == PlacementCookie ||
 		c.xPaddingPlacement == PlacementCookie ||
-		c.uplinkDataPlacement == PlacementCookie {
-		writer.Header().Set("Access-Control-Allow-Credentials", "true")
+		c.uplinkDataPlacement == PlacementCookie
+	if origin := requestHeader.Get("Origin"); origin == "" {
+		if !allowCredentials {
+			writer.Header().Set("Access-Control-Allow-Origin", "*")
+		}
+	} else if allowedOrigin, allowed := c.corsAllowedOrigin(origin, requestHeader.Get("Host"), allowCredentials); allowed {
+		writer.Header().Set("Access-Control-Allow-Origin", allowedOrigin)
+		writer.Header().Add("Vary", "Origin")
+		if allowCredentials {
+			writer.Header().Set("Access-Control-Allow-Credentials", "true")
+		}
 	}
 	if requestMethod == http.MethodOptions {
 		if requestedMethod := requestHeader.Get("Access-Control-Request-Method"); requestedMethod != "" {
@@ -574,6 +586,41 @@ func (c *config) writeResponseHeader(writer http.ResponseWriter, requestMethod s
 			writer.Header().Set("Access-Control-Allow-Headers", requestedHeaders)
 		}
 	}
+}
+
+// corsAllowedOrigin returns the value to send in Access-Control-Allow-Origin.
+// Configured origins win; without configuration only a same-origin request is
+// allowed. "*" is refused for credentialed requests.
+func (c *config) corsAllowedOrigin(origin, host string, allowCredentials bool) (string, bool) {
+	if len(c.allowedOrigins) > 0 {
+		for _, allowed := range c.allowedOrigins {
+			if allowed == "*" {
+				if allowCredentials {
+					return "", false
+				}
+				return "*", true
+			}
+			if strings.EqualFold(allowed, origin) {
+				return origin, true
+			}
+		}
+		return "", false
+	}
+	if isSameOrigin(origin, host) {
+		return origin, true
+	}
+	return "", false
+}
+
+func isSameOrigin(origin, host string) bool {
+	if origin == "" || host == "" {
+		return false
+	}
+	parsed, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(parsed.Host, host)
 }
 
 func (c *config) responsePaddingConfig() XPaddingConfig {

@@ -165,6 +165,8 @@ func (w *ReceivingWorker) ProcessSegment(seg *DataSegment) {
 	number := seg.Number
 	idx := number - w.nextNumber
 	if idx >= w.windowSize {
+		// The segment was decoded and handed to this worker; nobody else owns it.
+		seg.Release()
 		return
 	}
 	w.acklist.Clear(seg.SendingNext)

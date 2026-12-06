@@ -201,14 +201,14 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 	// packet-up
 	maxUploadSize := int(upload.cfg.scMaxEachPostBytes.rand())
 	uploadPipe := newUploadPipe(maxUploadSize)
-	go c.runPacketUp(uploadPipe, uploadURL, sessionId, maxUploadSize, uploadClient, uploadXmux)
+	go c.runPacketUp(connCtx, uploadPipe, uploadURL, sessionId, maxUploadSize, uploadClient, uploadXmux)
 	return newXHTTPConn(reader, uploadPipe, remoteAddr, localAddr, release), nil
 }
 
 // runPacketUp 把 uploadPipe 里累积的数据切成不超过 maxUploadSize 的块逐个 POST。
 // 每个 POST 写出请求后就继续发下一个，不等响应 (服务端按 seq 重排)；任一 POST
 // 失败则中断管道，后续 Write 返回错误。
-func (c *Client) runPacketUp(pipe *uploadPipe, requestURL, sessionId string, maxUploadSize int, client *dialerClient, xmux *xmuxClient) {
+func (c *Client) runPacketUp(connCtx context.Context, pipe *uploadPipe, requestURL, sessionId string, maxUploadSize int, client *dialerClient, xmux *xmuxClient) {
 	upload := c.upload
 	var (
 		seq       uint64
@@ -216,6 +216,10 @@ func (c *Client) runPacketUp(pipe *uploadPipe, requestURL, sessionId string, max
 		failed    atomic.Bool
 	)
 	for {
+		// 连接关闭后不再发起新的 POST；在途请求由 connCtx 取消。
+		if connCtx.Err() != nil {
+			return
+		}
 		// by offloading the uploads into a buffered pipe, multiple conn.Write
 		// calls get automatically batched together into larger POST requests.
 		// without batching, bandwidth is extremely limited.
@@ -242,7 +246,7 @@ func (c *Client) runPacketUp(pipe *uploadPipe, requestURL, sessionId string, max
 			var wroteOnce sync.Once
 			onWrote := func() { wroteOnce.Do(func() { close(wrote) }) }
 			go func(client *dialerClient) {
-				err := client.postPacket(c.ctx, requestURL, sessionId, seqStr, chunk, onWrote)
+				err := client.postPacket(connCtx, requestURL, sessionId, seqStr, chunk, onWrote)
 				onWrote()
 				if err != nil {
 					failed.Store(true)

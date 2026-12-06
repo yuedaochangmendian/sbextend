@@ -123,8 +123,9 @@ func (c *Config) GetHeaderType() string {
 	return c.HeaderType
 }
 
-// GetPacketHeader builds a new PacketHeader for this config.
-func (c *Config) GetPacketHeader() PacketHeader {
+// GetPacketHeader builds a new PacketHeader for this config. Header types with
+// random identifiers report a random source failure to the caller.
+func (c *Config) GetPacketHeader() (PacketHeader, error) {
 	return NewPacketHeader(c.GetHeaderType())
 }
 

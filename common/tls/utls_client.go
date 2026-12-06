@@ -98,6 +98,87 @@ func (c *UTLSClientConfig) STDConfig() (*STDConfig, error) {
 	return nil, E.New("unsupported usage for uTLS")
 }
 
+// stdClientConfig returns an equivalent standard-library client configuration.
+// QUIC (and therefore HTTP/3 XHTTP) always handshakes with crypto/tls, so the
+// uTLS fingerprint cannot be applied; every security-relevant setting carries
+// over instead of falling back to QUICClientConfig's unsupported default.
+func (c *UTLSClientConfig) stdClientConfig() *STDClientConfig {
+	cloned := &STDClientConfig{
+		ctx:                   c.ctx,
+		config:                stdTLSConfig(c.config),
+		serverName:            c.serverName,
+		disableSNI:            c.disableSNI,
+		verifyServerName:      c.verifyServerName,
+		handshakeTimeout:      c.handshakeTimeout,
+		fragment:              c.fragment,
+		fragmentFallbackDelay: c.fragmentFallbackDelay,
+		recordFragment:        c.recordFragment,
+		spoof:                 c.spoof,
+		spoofMethod:           c.spoofMethod,
+		mixedCaseSNI:          c.mixedCaseSNI,
+		customSNI:             c.customSNI,
+	}
+	// newSTDClient marks disable_sni as insecure and verifies the configured
+	// server name through VerifyConnection; mirror it so the converted config
+	// sends an empty SNI and still verifies the hostname.
+	if cloned.disableSNI {
+		cloned.config.InsecureSkipVerify = true
+	}
+	cloned.SetServerName(c.serverName)
+	return cloned
+}
+
+// stdTLSConfig copies the crypto/tls-compatible subset of a uTLS config. uTLS
+// specific fields (fingerprint state, InsecureServerNameToVerify, session id
+// generator, application settings) have no standard-library equivalent and are
+// intentionally dropped.
+func stdTLSConfig(config *utls.Config) *tls.Config {
+	if config == nil {
+		return &tls.Config{}
+	}
+	var curvePreferences []tls.CurveID
+	if len(config.CurvePreferences) > 0 {
+		curvePreferences = make([]tls.CurveID, len(config.CurvePreferences))
+		for index, curveID := range config.CurvePreferences {
+			curvePreferences[index] = tls.CurveID(curveID)
+		}
+	}
+	// utls.Certificate mirrors crypto/tls.Certificate field by field (only
+	// SupportedSignatureAlgorithms differs, which is not needed by QUIC), so
+	// client certificates survive the downgrade.
+	var certificates []tls.Certificate
+	if len(config.Certificates) > 0 {
+		certificates = make([]tls.Certificate, len(config.Certificates))
+		for index, certificate := range config.Certificates {
+			certificates[index] = tls.Certificate{
+				Certificate:                 certificate.Certificate,
+				PrivateKey:                  certificate.PrivateKey,
+				OCSPStaple:                  certificate.OCSPStaple,
+				SignedCertificateTimestamps: certificate.SignedCertificateTimestamps,
+				Leaf:                        certificate.Leaf,
+			}
+		}
+	}
+	return &tls.Config{
+		Certificates:                   certificates,
+		Rand:                           config.Rand,
+		Time:                           config.Time,
+		RootCAs:                        config.RootCAs,
+		NextProtos:                     slices.Clone(config.NextProtos),
+		ServerName:                     config.ServerName,
+		InsecureSkipVerify:             config.InsecureSkipVerify,
+		MinVersion:                     config.MinVersion,
+		MaxVersion:                     config.MaxVersion,
+		CipherSuites:                   slices.Clone(config.CipherSuites),
+		CurvePreferences:               curvePreferences,
+		VerifyPeerCertificate:          config.VerifyPeerCertificate,
+		SessionTicketsDisabled:         config.SessionTicketsDisabled,
+		EncryptedClientHelloConfigList: slices.Clone(config.EncryptedClientHelloConfigList),
+	}
+}
+
+var _ stdClientConvertible = (*UTLSClientConfig)(nil)
+
 func (c *UTLSClientConfig) Client(conn net.Conn) (Conn, error) {
 	if c.fragment || c.recordFragment {
 		conn = tf.NewConn(conn, c.ctx, c.fragment, c.recordFragment, c.fragmentFallbackDelay)

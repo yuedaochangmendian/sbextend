@@ -12,7 +12,6 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/tls"
 	"github.com/sagernet/sing-box/option"
-	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
@@ -176,12 +175,18 @@ func (s *Server) handlePacket(data []byte, remoteAddr net.Addr) {
 	}
 
 	// Create new connection
+	header, err := s.config.GetPacketHeader()
+	if err != nil {
+		s.releaseSessionSlot()
+		s.logRateLimited("KCP server: create packet header: " + err.Error())
+		return
+	}
 	writer := &serverPacketWriter{
 		conn:       s.listener,
 		remoteAddr: udpAddr,
 		server:     s,
 		connID:     connID,
-		header:     s.config.GetPacketHeader(),
+		header:     header,
 		security:   s.security,
 	}
 
@@ -322,7 +327,9 @@ func (w *serverPacketWriter) Write(b []byte) (int, error) {
 	if w.security != nil {
 		nonceSize := w.security.NonceSize()
 		nonce := buffer.Extend(nonceSize)
-		common.Must1(rand.Read(nonce))
+		if _, err := rand.Read(nonce); err != nil {
+			return 0, E.Cause(err, "generate nonce")
+		}
 
 		encrypted := w.security.Seal(nil, nonce, b, nil)
 		buffer.Write(encrypted)

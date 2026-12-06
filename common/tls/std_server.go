@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"maps"
 	"net"
 	"slices"
 	"strings"
@@ -166,10 +167,46 @@ func (c *STDServerConfig) Server(conn net.Conn) (Conn, error) {
 }
 
 func (c *STDServerConfig) Clone() Config {
-	return &STDServerConfig{
-		config:           c.config.Clone(),
-		handshakeTimeout: c.handshakeTimeout,
+	c.access.RLock()
+	defer c.access.RUnlock()
+	cloned := &STDServerConfig{
+		ctx:                 c.ctx,
+		config:              c.config.Clone(),
+		handshakeTimeout:    c.handshakeTimeout,
+		logger:              c.logger,
+		certificateProvider: c.certificateProvider,
+		rejectUnknownSNI:    c.rejectUnknownSNI,
+		serverNames:         maps.Clone(c.serverNames),
 	}
+	// tls.Config.Clone copies the callback closure, which is bound to the source
+	// config. Rebuild it so the clone enforces its own SNI policy instead of
+	// aliasing the original.
+	cloned.config.GetConfigForClient = cloned.getConfigForClient
+	return cloned
+}
+
+func (c *STDServerConfig) getConfigForClient(info *tls.ClientHelloInfo) (*tls.Config, error) {
+	c.access.RLock()
+	defer c.access.RUnlock()
+	if c.rejectUnknownSNI {
+		sni := info.ServerName
+		if len(c.serverNames) > 0 {
+			if sni == "" || !c.serverNames[sni] {
+				return nil, E.New("unknown or missing server name")
+			}
+		} else if sni != "" {
+			return nil, E.New("unknown server name: no server names configured")
+		}
+	}
+	if c.certificateProvider != nil && info.ServerName != "" {
+		acmeNextProtos := c.certificateProvider.GetACMENextProtos()
+		if len(acmeNextProtos) > 0 && slices.Equal(info.SupportedProtos, acmeNextProtos) {
+			config := c.config.Clone()
+			config.NextProtos = acmeNextProtos
+			return config, nil
+		}
+	}
+	return c.config, nil
 }
 
 func (c *STDServerConfig) Start() error {
@@ -484,29 +521,7 @@ func NewSTDServer(ctx context.Context, logger log.ContextLogger, options option.
 		rejectUnknownSNI:      options.RejectUnknownSNI,
 		serverNames:           serverNames,
 	}
-	serverConfig.config.GetConfigForClient = func(info *tls.ClientHelloInfo) (*tls.Config, error) {
-		serverConfig.access.RLock()
-		defer serverConfig.access.RUnlock()
-		if serverConfig.rejectUnknownSNI {
-			sni := info.ServerName
-			if len(serverConfig.serverNames) > 0 {
-				if sni == "" || !serverConfig.serverNames[sni] {
-					return nil, E.New("unknown or missing server name")
-				}
-			} else if sni != "" {
-				return nil, E.New("unknown server name: no server names configured")
-			}
-		}
-		if serverConfig.certificateProvider != nil && info.ServerName != "" {
-			acmeNextProtos := serverConfig.certificateProvider.GetACMENextProtos()
-			if len(acmeNextProtos) > 0 && slices.Equal(info.SupportedProtos, acmeNextProtos) {
-				config := serverConfig.config.Clone()
-				config.NextProtos = acmeNextProtos
-				return config, nil
-			}
-		}
-		return serverConfig.config, nil
-	}
+	serverConfig.config.GetConfigForClient = serverConfig.getConfigForClient
 	var config ServerConfig = serverConfig
 	if options.KernelTx || options.KernelRx {
 		if !C.IsLinux {

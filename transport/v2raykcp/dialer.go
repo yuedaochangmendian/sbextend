@@ -10,7 +10,6 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/tls"
 	"github.com/sagernet/sing-box/option"
-	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -56,7 +55,11 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 
 	// Generate conversation ID
 	var convID uint16
-	binary.Read(rand.Reader, binary.BigEndian, &convID)
+	err = binary.Read(rand.Reader, binary.BigEndian, &convID)
+	if err != nil {
+		udpConn.Close()
+		return nil, E.Cause(err, "generate conversation id")
+	}
 
 	// Create KCP connection
 	kcpConn, err := c.createConnection(ctx, packetConn, c.serverAddr.UDPAddr(), convID)
@@ -89,7 +92,10 @@ func (c *Client) createConnection(ctx context.Context, conn N.PacketConn, remote
 	}
 
 	// Create packet header
-	header := c.config.GetPacketHeader()
+	header, err := c.config.GetPacketHeader()
+	if err != nil {
+		return nil, E.Cause(err, "create packet header")
+	}
 
 	// Create packet writer
 	writer := &kcpPacketWriter{
@@ -180,7 +186,9 @@ func (w *kcpPacketWriter) Write(b []byte) (int, error) {
 	if w.security != nil {
 		nonceSize := w.security.NonceSize()
 		nonce := packet.Extend(nonceSize)
-		common.Must1(rand.Read(nonce))
+		if _, err := rand.Read(nonce); err != nil {
+			return 0, E.Cause(err, "generate nonce")
+		}
 
 		encrypted := w.security.Seal(nil, nonce, b, nil)
 		packet.Write(encrypted)

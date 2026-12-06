@@ -47,3 +47,37 @@ func TestServerNamesPolicy(t *testing.T) {
 	})
 	require.EqualError(t, err, "server_name and server_names cannot be configured at the same time")
 }
+
+// A clone must own its SNI policy: the copied tls.Config previously kept a
+// GetConfigForClient closure bound to the original object, and the policy fields
+// were not copied at all, so the clone silently aliased the source.
+func TestServerNamesCloneIsIndependent(t *testing.T) {
+	config, err := NewSTDServer(context.Background(), logger.NOP(), option.InboundTLSOptions{
+		Enabled: true, Insecure: true, ServerName: "one.example",
+	})
+	require.NoError(t, err)
+	source := config.(*STDServerConfig)
+	clone := config.Clone().(*STDServerConfig)
+	require.False(t, clone.rejectUnknownSNI)
+
+	clone.rejectUnknownSNI = true
+	clone.serverNames["clone.example"] = true
+	require.NotContains(t, source.serverNames, "clone.example", "clone must not share the server names map")
+
+	// The rebuilt callback is bound to the clone; the source keeps its own policy.
+	sourceStdConfig, err := source.STDConfig()
+	require.NoError(t, err)
+	_, err = sourceStdConfig.GetConfigForClient(&stdtls.ClientHelloInfo{ServerName: "other.example"})
+	require.NoError(t, err)
+
+	cloneStdConfig, err := clone.STDConfig()
+	require.NoError(t, err)
+	for _, allowed := range []string{"one.example", "clone.example"} {
+		_, err = cloneStdConfig.GetConfigForClient(&stdtls.ClientHelloInfo{ServerName: allowed})
+		require.NoError(t, err, "clone must allow %q", allowed)
+	}
+	for _, denied := range []string{"", "other.example"} {
+		_, err = cloneStdConfig.GetConfigForClient(&stdtls.ClientHelloInfo{ServerName: denied})
+		require.Error(t, err, "clone must reject %q", denied)
+	}
+}

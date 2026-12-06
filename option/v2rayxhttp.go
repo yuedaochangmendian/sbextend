@@ -4,6 +4,8 @@ import (
 	"strconv"
 	"strings"
 
+	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/schema"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/common/json/badoption"
@@ -50,6 +52,9 @@ type V2RayXHTTPOptions struct {
 	Path    string                     `json:"path,omitempty"`
 	Mode    string                     `json:"mode,omitempty"`
 	Headers badoption.HTTPHeader       `json:"headers,omitempty"`
+	// AllowedOrigins 是服务端 CORS 白名单，供浏览器 dialer 跨域使用。留空时
+	// 只允许同源请求；"*" 不会与凭证 (cookie placement) 同时生效。
+	AllowedOrigins badoption.Listable[string] `json:"allowed_origins,omitempty"`
 
 	XPaddingBytes     XHTTPRange `json:"x_padding_bytes,omitzero"`
 	XPaddingObfsMode  bool       `json:"x_padding_obfs_mode,omitempty"`
@@ -129,6 +134,18 @@ type XHTTPRange struct {
 
 func (r XHTTPRange) IsZero() bool {
 	return r.From == 0 && r.To == 0
+}
+
+// DescribeSchema documents the accepted JSON forms of a range: an integer or a
+// "from-to" string.
+func (r XHTTPRange) DescribeSchema(builder schema.Builder) (*schema.Node, error) {
+	return schema.AnyOf(schema.IntegerNode(), schema.StringNode()), nil
+}
+
+// TransportType implements option.V2RayTransportPluginOptions so the options
+// registry and the transport registry are tied to the same type name.
+func (o V2RayXHTTPOptions) TransportType() string {
+	return C.V2RayTransportTypeXHTTP
 }
 
 func (r XHTTPRange) String() string {

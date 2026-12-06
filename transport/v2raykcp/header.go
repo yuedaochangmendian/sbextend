@@ -3,6 +3,8 @@ package v2raykcp
 import (
 	"crypto/rand"
 	"encoding/binary"
+
+	E "github.com/sagernet/sing/common/exceptions"
 )
 
 // used only by KCP to add an obfuscating header before encrypted payload.
@@ -14,20 +16,39 @@ type PacketHeader interface {
 // NewPacketHeader creates a new PacketHeader instance for the given header type.
 // Supported values: none, srtp, utp, wechat-video,
 // dtls, wireguard. Unknown types fall back to no header.
-func NewPacketHeader(headerType string) PacketHeader {
+//
+// The obfuscation headers carry freshly generated crypto/rand identifiers, so a
+// random source failure is reported instead of silently serializing zeros.
+func NewPacketHeader(headerType string) (PacketHeader, error) {
 	switch headerType {
 	case "srtp":
-		return newSRTPHeader()
+		number, err := randomUint16()
+		if err != nil {
+			return nil, E.Cause(err, "generate srtp header")
+		}
+		return &srtpHeader{header: 0xB5E8, number: number}, nil
 	case "utp":
-		return newUTPHeader()
+		connectionID, err := randomUint16()
+		if err != nil {
+			return nil, E.Cause(err, "generate utp header")
+		}
+		return &utpHeader{header: 1, extension: 0, connectionID: connectionID}, nil
 	case "wechat-video":
-		return newWechatVideoHeader()
+		sn, err := randomUint32()
+		if err != nil {
+			return nil, E.Cause(err, "generate wechat video header")
+		}
+		return &wechatVideoHeader{sn: sn}, nil
 	case "dtls":
-		return newDTLSHeader()
+		epoch, err := randomUint16()
+		if err != nil {
+			return nil, E.Cause(err, "generate dtls header")
+		}
+		return &dtlsHeader{epoch: epoch, sequence: 0, length: 17}, nil
 	case "wireguard":
-		return newWireguardHeader()
+		return newWireguardHeader(), nil
 	default:
-		return nil
+		return nil, nil
 	}
 }
 
@@ -50,13 +71,6 @@ type srtpHeader struct {
 	number uint16
 }
 
-func newSRTPHeader() *srtpHeader {
-	return &srtpHeader{
-		header: 0xB5E8,
-		number: randomUint16(),
-	}
-}
-
 func (*srtpHeader) Size() int {
 	return 4
 }
@@ -75,14 +89,6 @@ type utpHeader struct {
 	connectionID uint16
 }
 
-func newUTPHeader() *utpHeader {
-	return &utpHeader{
-		header:       1,
-		extension:    0,
-		connectionID: randomUint16(),
-	}
-}
-
 func (*utpHeader) Size() int {
 	return 4
 }
@@ -97,12 +103,6 @@ func (u *utpHeader) Serialize(b []byte) {
 
 type wechatVideoHeader struct {
 	sn uint32
-}
-
-func newWechatVideoHeader() *wechatVideoHeader {
-	return &wechatVideoHeader{
-		sn: randomUint32(),
-	}
 }
 
 func (*wechatVideoHeader) Size() int {
@@ -129,14 +129,6 @@ type dtlsHeader struct {
 	epoch    uint16
 	length   uint16
 	sequence uint32
-}
-
-func newDTLSHeader() *dtlsHeader {
-	return &dtlsHeader{
-		epoch:    randomUint16(),
-		sequence: 0,
-		length:   17,
-	}
 }
 
 func (*dtlsHeader) Size() int {
@@ -185,18 +177,20 @@ func (*wireguardHeader) Serialize(b []byte) {
 
 // ----- helpers -----
 
-func randomUint16() uint16 {
+func randomUint16() (uint16, error) {
 	var b [2]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return 0
+	_, err := rand.Read(b[:])
+	if err != nil {
+		return 0, err
 	}
-	return binary.BigEndian.Uint16(b[:])
+	return binary.BigEndian.Uint16(b[:]), nil
 }
 
-func randomUint32() uint32 {
+func randomUint32() (uint32, error) {
 	var b [4]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return 0
+	_, err := rand.Read(b[:])
+	if err != nil {
+		return 0, err
 	}
-	return binary.BigEndian.Uint32(b[:])
+	return binary.BigEndian.Uint32(b[:]), nil
 }

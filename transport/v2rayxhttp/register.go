@@ -26,13 +26,18 @@ import (
 //
 // 都在这里一次性注册，调用方只需在 include/ 用 build tag 控制导入即可。
 func RegisterPlugin() {
-	option.RegisterV2RayTransportOptions(C.V2RayTransportTypeXHTTP, func() any {
+	option.RegisterV2RayTransportOptions(C.V2RayTransportTypeXHTTP, func() option.V2RayTransportPluginOptions {
 		return new(option.V2RayXHTTPOptions)
 	})
 	v2ray.RegisterPlugin(C.V2RayTransportTypeXHTTP, v2ray.TransportPlugin{
 		Server: serverAdapter,
 		Client: clientAdapter,
 	})
+	// 两个 registry 必须在启动时一致；注册逻辑错位直接 panic，而不是等到第一次连接。
+	err := v2ray.CheckPluginConsistency()
+	if err != nil {
+		panic(err)
+	}
 }
 
 // serverAdapter / clientAdapter 把 registry 的 any 参数 assert 回具体类型，
