@@ -34,12 +34,33 @@ func NewConfig(options option.V2RayKCPOptions) *Config {
 	}
 }
 
+// Bounds that keep the KCP state machine's arithmetic safe: TTI drives a
+// 1000/TTI divisor (tti > 1000 divides by zero) and MTU feeds uint32 mss
+// subtraction (mtu < 24 underflows).
+const (
+	minMTUValue  = uint32(128)
+	maxMTUValue  = uint32(65535)
+	minTTIValue  = uint32(10)
+	maxTTIValue  = uint32(1000)
+	maxBufferMiB = uint32(256)
+)
+
+func clampUint32(value, minValue, maxValue uint32) uint32 {
+	if value < minValue {
+		return minValue
+	}
+	if value > maxValue {
+		return maxValue
+	}
+	return value
+}
+
 // GetMTUValue returns the value of MTU settings.
 func (c *Config) GetMTUValue() uint32 {
 	if c == nil || c.MTU == 0 {
 		return 1350
 	}
-	return c.MTU
+	return clampUint32(c.MTU, minMTUValue, maxMTUValue)
 }
 
 // GetTTIValue returns the value of TTI settings.
@@ -47,7 +68,7 @@ func (c *Config) GetTTIValue() uint32 {
 	if c == nil || c.TTI == 0 {
 		return 50
 	}
-	return c.TTI
+	return clampUint32(c.TTI, minTTIValue, maxTTIValue)
 }
 
 // GetUplinkCapacityValue returns the value of UplinkCapacity settings.
@@ -66,12 +87,16 @@ func (c *Config) GetDownlinkCapacityValue() uint32 {
 	return c.DownlinkCapacity
 }
 
+func bufferBytes(mib uint32) uint32 {
+	return clampUint32(mib, 1, maxBufferMiB) * 1024 * 1024
+}
+
 // GetWriteBufferSize returns the size of WriterBuffer in bytes.
 func (c *Config) GetWriteBufferSize() uint32 {
 	if c == nil || c.WriteBufferSize == 0 {
 		return 2 * 1024 * 1024
 	}
-	return c.WriteBufferSize * 1024 * 1024
+	return bufferBytes(c.WriteBufferSize)
 }
 
 // GetReadBufferSize returns the size of ReadBuffer in bytes.
@@ -79,7 +104,7 @@ func (c *Config) GetReadBufferSize() uint32 {
 	if c == nil || c.ReadBufferSize == 0 {
 		return 2 * 1024 * 1024
 	}
-	return c.ReadBufferSize * 1024 * 1024
+	return bufferBytes(c.ReadBufferSize)
 }
 
 // GetSecurity returns the security settings.

@@ -219,6 +219,12 @@ func newConfig(options *option.V2RayXHTTPOptions) (*config, error) {
 	}
 
 	c.sessionIDLength = newRange(options.SessionIDLength)
+	// Session IDs are byte strings: a range beyond 256 would make the room-size
+	// computation astronomically large (and previously OOM/hang before any
+	// connection was accepted), so reject it here with a clear error.
+	if c.sessionIDLength.From <= 0 || c.sessionIDLength.From > c.sessionIDLength.To || c.sessionIDLength.To > 256 {
+		return nil, E.New("xhttp: session_id_length must be within 1..256")
+	}
 	if options.SessionIDTable != "" {
 		c.sessionIDTable = options.SessionIDTable
 		if predefined, loaded := predefinedSessionIDTables[c.sessionIDTable]; loaded {
@@ -344,11 +350,17 @@ func defaultMetaKey(placement, headerKey, otherKey string) string {
 }
 
 func sessionIDRoomSize(tableSize int, from, to int32) *big.Int {
+	// Defensive bounds: tableSize <= 0 or an inverted / out-of-range span yields
+	// an empty room, which callers reject as "too small". The int64 loop avoids
+	// int32 overflow (to == MaxInt32 used to loop forever).
+	if tableSize <= 0 || from < 0 || from > to || to > 256 {
+		return new(big.Int)
+	}
 	base := big.NewInt(int64(tableSize))
 	sum := new(big.Int)
 	term := new(big.Int)
-	for k := from; k <= to; k++ {
-		term.Exp(base, big.NewInt(int64(k)), nil)
+	for k := int64(from); k <= int64(to); k++ {
+		term.Exp(base, big.NewInt(k), nil)
 		sum.Add(sum, term)
 	}
 	return sum
