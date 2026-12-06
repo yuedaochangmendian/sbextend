@@ -15,21 +15,33 @@ claim any affiliation with or endorsement by the upstream projects.
      protocol/vless/encryption/* (byte-identical), common/tls/reality_client.go
      and reality_server.go (adapted), transport/v2rayxhttp/*.
    - github.com/MiChongs/utls (uTLS fork with REALITY extensions), used via replace.
-   - License: GPL-3.0-or-later.
+   - License: GPL-3.0-or-later; Xray-derived portions are MPL-2.0 (see 3).
 
-3. XTLS / Xray-core
-   - VLESS Encryption (mlkem768x25519plus) and REALITY are wire-compatible with
-     XTLS/Xray-core (https://github.com/XTLS/Xray-core), MPL-2.0; the ported code
-     is derivative of Xray-core and remains available in this repository.
-   - github.com/XTLS/REALITY - MPL-2.0.
+3. XTLS / Xray-core (MPL-2.0)
+   - The following files are derivative of XTLS/Xray-core and XTLS/REALITY
+     (https://github.com/XTLS/Xray-core, https://github.com/XTLS/REALITY) and
+     remain available under MPL-2.0 in this repository:
+       protocol/vless/encryption/*   VLESS Encryption (mlkem768x25519plus)
+       common/tls/reality_*.go      REALITY, adapted to throneproj alpha.16
+       transport/v2rayxhttp/*       XHTTP (splithttp)
+       option/v2rayxhttp.go         XHTTP configuration schema/constants
+   - MPL-2.0 is compatible with this repository's GPL-3.0-or-later aggregate;
+     the Xray-derived portions stay under MPL-2.0.
 
-4. XHTTP / mKCP / juicity / v2raykcp
-   - transport/v2rayxhttp, transport/v2raykcp, protocol/juicity, transport/juicity
-     ported from github.com/yuedaochangmendian/sing-box-ext (v1.15.0-ext.12) and
-     MiChongs; XHTTP derives from XTLS/Xray-core, mKCP from KCP.
-   - github.com/xtaci/kcp-go/v5 (MIT) where used.
+4. Transport ports
+   - transport/v2rayxhttp: XHTTP, ported from XTLS/Xray-core (MPL-2.0) via
+     github.com/yuedaochangmendian/sing-box-ext (v1.15.0-ext.12) and MiChongs.
+   - transport/v2raykcp: mKCP, hand-ported from github.com/v2ray/v2ray-core
+     transport/internet/kcp (MIT); it is not derived from kcp-go.
+   - protocol/juicity, transport/juicity: juicity, from
+     github.com/yuedaochangmendian/sing-box-ext (v1.15.0-ext.12) and MiChongs.
+   - transport/dnstt uses github.com/xtaci/kcp-go/v5 (MIT).
 
-5. Other modules used through the Go module graph: github.com/gofrs/uuid/v5
+5. Go standard library
+   - common/list is a generics port of Go's container/list (Copyright (c) 2009
+     The Go Authors), BSD-3-Clause; the license text is in common/list/LICENSE.
+
+6. Other modules used through the Go module graph: github.com/gofrs/uuid/v5
    (Apache-2.0), github.com/cloudflare/circl (BSD-3-Clause), github.com/stretchr/testify
    (MIT), github.com/sagernet/sing-vmess (GPL-3.0-or-later).
 

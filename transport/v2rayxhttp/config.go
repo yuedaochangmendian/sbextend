@@ -226,8 +226,10 @@ func newConfig(options *option.V2RayXHTTPOptions) (*config, error) {
 	// Session IDs are byte strings: a range beyond 256 would make the room-size
 	// computation astronomically large (and previously OOM/hang before any
 	// connection was accepted), so reject it here with a clear error.
-	if c.sessionIDLength.From <= 0 || c.sessionIDLength.From > c.sessionIDLength.To || c.sessionIDLength.To > 256 {
-		return nil, E.New("xhttp: session_id_length must be within 1..256")
+	// Zero is the default (UUIDv4 session IDs): only a negative or inverted
+	// range is invalid. The table branch below still requires From > 0.
+	if c.sessionIDLength.From < 0 || c.sessionIDLength.From > c.sessionIDLength.To || c.sessionIDLength.To > 256 {
+		return nil, E.New("xhttp: session_id_length must be within 0..256")
 	}
 	if options.SessionIDTable != "" {
 		c.sessionIDTable = options.SessionIDTable
