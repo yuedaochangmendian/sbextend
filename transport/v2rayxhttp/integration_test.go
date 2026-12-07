@@ -36,13 +36,22 @@ const integrationTimeout = 30 * time.Second
 // a test can prove that the round trip really reached the server.
 type echoHandler struct {
 	tunnels atomic.Int64
+	// readErrors, when set, receives the error a tunnel's copy loop ended with,
+	// so a test can assert on the server-side failure the transport reported.
+	readErrors chan error
 }
 
 func (h *echoHandler) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
 	h.tunnels.Add(1)
 	go func() {
 		defer onClose(nil)
-		_, _ = io.Copy(conn, conn)
+		_, copyErr := io.Copy(conn, conn)
+		if copyErr != nil && h.readErrors != nil {
+			select {
+			case h.readErrors <- copyErr:
+			default:
+			}
+		}
 		_ = conn.Close()
 	}()
 }
@@ -106,6 +115,13 @@ func testClientTLSOptions(alpn ...string) *option.OutboundTLSOptions {
 // constructor owns the TLS config and wraps the listener in Serve.
 func startTestServer(t *testing.T, xhttpOptions *option.V2RayXHTTPOptions, tlsOptions *option.InboundTLSOptions) *testXHTTPServer {
 	t.Helper()
+	return startTestServerWithHandler(t, xhttpOptions, tlsOptions, &echoHandler{})
+}
+
+// startTestServerWithHandler is startTestServer with a caller-supplied echo
+// handler, for tests that need to observe what the transport handed up.
+func startTestServerWithHandler(t *testing.T, xhttpOptions *option.V2RayXHTTPOptions, tlsOptions *option.InboundTLSOptions, handler *echoHandler) *testXHTTPServer {
+	t.Helper()
 	serverCtx, cancelServer := context.WithCancel(context.Background())
 	t.Cleanup(cancelServer)
 	var serverTLS boxtls.ServerConfig
@@ -122,7 +138,6 @@ func startTestServer(t *testing.T, xhttpOptions *option.V2RayXHTTPOptions, tlsOp
 			t.Cleanup(func() { _ = serverTLS.Close() })
 		}
 	}
-	handler := &echoHandler{}
 	transport, err := NewServer(serverCtx, logger.NOP(), xhttpOptions, serverTLS, handler)
 	if err != nil {
 		t.Fatalf("create xhttp server: %v", err)
@@ -555,8 +570,14 @@ func TestPacketUpUploadQueueReordersRequests(t *testing.T) {
 	}
 }
 
-// TestXMUXMaxConnectionsReusesOneConnection: max_connections=1 has to keep the
-// tunnel traffic on a single underlying HTTP/2 connection across dials.
+// TestXMUXMaxConnectionsReusesOneConnection: max_connections=1 has to keep all
+// tunnel traffic on a single underlying HTTP/2 connection.
+//
+// The tunnels stay open on purpose: Close cancels the context of the last
+// in-flight packet-up POST, and the client (like upstream Xray) marks the shared
+// connection closed when a POST is canceled, so a close before the next dial
+// would race the reuse assertion. Keeping every tunnel open observes the same
+// bound without that race.
 func TestXMUXMaxConnectionsReusesOneConnection(t *testing.T) {
 	xhttpOptions := &option.V2RayXHTTPOptions{
 		Path: "/xhttp",
@@ -569,12 +590,12 @@ func TestXMUXMaxConnectionsReusesOneConnection(t *testing.T) {
 	for round := 0; round < 3; round++ {
 		conn := client.dial(t)
 		echoRoundTrip(t, conn, testPayload(256))
-		if err := conn.Close(); err != nil {
-			t.Fatalf("close tunnel %d: %v", round, err)
+		if count := server.listener.count(); count != 1 {
+			t.Fatalf("max_connections=1 must multiplex %d tunnels on one TCP connection, accepted %d", round+1, count)
 		}
 	}
-	if count := server.listener.count(); count != 1 {
-		t.Fatalf("max_connections=1 must multiplex 3 tunnels on one TCP connection, accepted %d", count)
+	if count := server.handler.count(); count != 3 {
+		t.Fatalf("expected 3 tunnels, got %d", count)
 	}
 }
 
