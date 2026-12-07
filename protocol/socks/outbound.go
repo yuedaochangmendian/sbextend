@@ -1,0 +1,152 @@
+package socks
+
+import (
+	"context"
+	"net"
+	"net/netip"
+
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/outbound"
+	"github.com/sagernet/sing-box/common/dialer"
+	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/common"
+	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/sagernet/sing/common/logger"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/common/uot"
+	"github.com/sagernet/sing/protocol/socks"
+	"github.com/sagernet/sing/service"
+)
+
+func RegisterOutbound(registry *outbound.Registry) {
+	outbound.Register[option.SOCKSOutboundOptions](registry, C.TypeSOCKS, NewOutbound)
+}
+
+var _ adapter.Outbound = (*Outbound)(nil)
+
+type Outbound struct {
+	outbound.Adapter
+	dnsRouter            adapter.DNSRouter
+	logger               logger.ContextLogger
+	client               *socks.Client
+	resolve              bool
+	innerDNSQueryOptions adapter.DNSQueryOptions
+	uotClient            *uot.Client
+	tcpConcurrent        dialer.TCPConcurrentPolicy
+}
+
+func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.SOCKSOutboundOptions) (adapter.Outbound, error) {
+	var version socks.Version
+	var err error
+	if options.Version != "" {
+		version, err = socks.ParseVersion(options.Version)
+	} else {
+		version = socks.Version5
+	}
+	if err != nil {
+		return nil, err
+	}
+	networks := options.Network.Build()
+	if version != socks.Version5 && !common.PtrValueOrDefault(options.UDPOverTCP).Enabled {
+		// SOCKS4 and SOCKS4a only define CONNECT, so UDP needs UDP over TCP.
+		if options.Network != "" && common.Contains(networks, N.NetworkUDP) {
+			return nil, E.New("SOCKS", version, " does not support UDP, enable udp_over_tcp or set network to tcp")
+		}
+		networks = common.Filter(networks, func(it string) bool {
+			return it != N.NetworkUDP
+		})
+	}
+	outboundDialer, err := dialer.New(ctx, options.DialerOptions, options.ServerIsDomain())
+	if err != nil {
+		return nil, err
+	}
+	outbound := &Outbound{
+		Adapter:   outbound.NewAdapterWithDialerOptions(C.TypeSOCKS, tag, networks, options.DialerOptions),
+		dnsRouter: service.FromContext[adapter.DNSRouter](ctx),
+		logger:    logger,
+		client:    socks.NewClient(outboundDialer, options.ServerOptions.Build(), version, options.Username, options.Password),
+		resolve:   version == socks.Version4,
+	}
+	outbound.tcpConcurrent = dialer.NewProxyTCPConcurrentPolicy(ctx, options.TCPConcurrent)
+	if version == socks.Version4 && options.InnerDomainResolver != nil {
+		innerDNSOpts, err := dialer.NewInnerDNSQueryOptions(ctx, options.InnerDomainResolver)
+		if err != nil {
+			return nil, E.Cause(err, "inner domain resolver")
+		}
+		outbound.innerDNSQueryOptions = innerDNSOpts
+	}
+	uotOptions := common.PtrValueOrDefault(options.UDPOverTCP)
+	if uotOptions.Enabled {
+		outbound.uotClient = &uot.Client{
+			Dialer:  outbound.client,
+			Version: uotOptions.Version,
+		}
+	}
+	return outbound, nil
+}
+
+func (h *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	ctx, metadata := adapter.ExtendContext(ctx)
+	metadata.Outbound = h.Tag()
+	metadata.Destination = destination
+	switch N.NetworkName(network) {
+	case N.NetworkTCP:
+		h.logger.InfoContext(ctx, "outbound connection to ", destination)
+	case N.NetworkUDP:
+		if h.uotClient != nil {
+			h.logger.InfoContext(ctx, "outbound UoT connect packet connection to ", destination)
+			return h.uotClient.DialContext(ctx, network, destination)
+		}
+		h.logger.InfoContext(ctx, "outbound packet connection to ", destination)
+	default:
+		return nil, E.Extend(N.ErrUnknownNetwork, network)
+	}
+	if h.resolve && destination.IsDomain() {
+		destinationAddresses, err := h.dnsRouter.Lookup(ctx, destination.Fqdn, h.innerDNSQueryOptions)
+		if err != nil {
+			return nil, err
+		}
+		return dialer.DialSerialConcurrent(ctx, h.tcpConcurrent, h.client, network, destination, destinationAddresses)
+	}
+	return h.client.DialContext(ctx, network, destination)
+}
+
+// DialParallel connects to route-resolved addresses through the server, racing
+// them when the outbound sets tcp_concurrent: the race needs a server that
+// replies to CONNECT only once it reached the destination.
+func (h *Outbound) DialParallel(ctx context.Context, network string, destination M.Socksaddr, destinationAddresses []netip.Addr) (net.Conn, error) {
+	if N.NetworkName(network) != N.NetworkTCP {
+		return dialer.DialEach(ctx, h, network, destination, destinationAddresses)
+	}
+	ctx, metadata := adapter.ExtendContext(ctx)
+	metadata.Outbound = h.Tag()
+	metadata.Destination = destination
+	h.logger.InfoContext(ctx, "outbound connection to ", destination)
+	return dialer.DialSerialConcurrent(ctx, h.tcpConcurrent, h.client, network, destination, destinationAddresses)
+}
+
+func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	ctx, metadata := adapter.ExtendContext(ctx)
+	metadata.Outbound = h.Tag()
+	metadata.Destination = destination
+	if h.uotClient != nil {
+		h.logger.InfoContext(ctx, "outbound UoT packet connection to ", destination)
+		return h.uotClient.ListenPacket(ctx, destination)
+	}
+	if h.resolve && destination.IsDomain() {
+		destinationAddresses, err := h.dnsRouter.Lookup(ctx, destination.Fqdn, h.innerDNSQueryOptions)
+		if err != nil {
+			return nil, err
+		}
+		packetConn, _, err := N.ListenSerial(ctx, h.client, destination, destinationAddresses)
+		if err != nil {
+			return nil, err
+		}
+		return packetConn, nil
+	}
+	h.logger.InfoContext(ctx, "outbound packet connection to ", destination)
+	return h.client.ListenPacket(ctx, destination)
+}

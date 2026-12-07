@@ -1,0 +1,447 @@
+//go:build with_utls
+
+package tls
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"net"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/sagernet/sing-box/adapter"
+	tf "github.com/sagernet/sing-box/common/tlsfragment"
+	"github.com/sagernet/sing-box/common/tlsspoof"
+	"github.com/sagernet/sing-box/common/utlsid"
+	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/common"
+	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/sagernet/sing/common/logger"
+	"github.com/sagernet/sing/common/ntp"
+	"github.com/sagernet/sing/service/filemanager"
+
+	utls "github.com/metacubex/utls"
+	"golang.org/x/net/http2"
+)
+
+type UTLSClientConfig struct {
+	ctx                   context.Context
+	config                *utls.Config
+	serverName            string
+	certificateServerName string
+	disableSNI            bool
+	verifyServerName      bool
+	certificatePinSHA256  []byte
+	handshakeTimeout      time.Duration
+	id                    utls.ClientHelloID
+	fragment              bool
+	fragmentFallbackDelay time.Duration
+	recordFragment        bool
+	spoof                 string
+	spoofMethod           tlsspoof.Method
+}
+
+func (c *UTLSClientConfig) ServerName() string {
+	return c.serverName
+}
+
+func (c *UTLSClientConfig) SetServerName(serverName string) {
+	c.serverName = serverName
+	if len(c.certificatePinSHA256) > 0 {
+		c.config.ServerName = serverName
+		if c.disableSNI {
+			c.config.ServerName = ""
+		}
+		c.config.InsecureServerNameToVerify = ""
+		c.config.VerifyConnection = func(state utls.ConnectionState) error {
+			return VerifyCertificatePinSHA256(c.certificatePinSHA256, c.verificationServerName(), c.config.Time, state.PeerCertificates)
+		}
+		return
+	}
+	if c.disableSNI {
+		c.config.ServerName = ""
+	} else {
+		c.config.ServerName = serverName
+	}
+	if c.verifyServerName {
+		c.config.InsecureServerNameToVerify = c.verificationServerName()
+	}
+}
+
+func (c *UTLSClientConfig) verificationServerName() string {
+	if c.certificateServerName != "" {
+		return c.certificateServerName
+	}
+	return c.serverName
+}
+
+func (c *UTLSClientConfig) NextProtos() []string {
+	return c.config.NextProtos
+}
+
+func (c *UTLSClientConfig) SetNextProtos(nextProto []string) {
+	if len(nextProto) == 1 && nextProto[0] == http2.NextProtoTLS {
+		nextProto = append(nextProto, "http/1.1")
+	}
+	c.config.NextProtos = nextProto
+}
+
+func (c *UTLSClientConfig) HandshakeTimeout() time.Duration {
+	return c.handshakeTimeout
+}
+
+func (c *UTLSClientConfig) SetHandshakeTimeout(timeout time.Duration) {
+	c.handshakeTimeout = timeout
+}
+
+func (c *UTLSClientConfig) STDConfig() (*STDConfig, error) {
+	return nil, E.New("unsupported usage for uTLS")
+}
+
+// stdClientConfig 返回去掉 uTLS 指纹、其余设置等价的标准库客户端配置，供 QUIC 使用。
+// 分片与 spoof 只作用于 TCP 上的 ClientHello，不带过去。
+func (c *UTLSClientConfig) stdClientConfig() *STDClientConfig {
+	tlsConfig := &tls.Config{
+		Time:                           c.config.Time,
+		RootCAs:                        c.config.RootCAs,
+		NextProtos:                     slices.Clone(c.config.NextProtos),
+		InsecureSkipVerify:             c.config.InsecureSkipVerify || c.verifyServerName,
+		VerifyPeerCertificate:          c.config.VerifyPeerCertificate,
+		CipherSuites:                   slices.Clone(c.config.CipherSuites),
+		MinVersion:                     c.config.MinVersion,
+		MaxVersion:                     c.config.MaxVersion,
+		EncryptedClientHelloConfigList: slices.Clone(c.config.EncryptedClientHelloConfigList),
+	}
+	for _, curve := range c.config.CurvePreferences {
+		tlsConfig.CurvePreferences = append(tlsConfig.CurvePreferences, tls.CurveID(curve))
+	}
+	if len(c.config.Certificates) > 0 {
+		clientCertificates := make([]tls.Certificate, 0, len(c.config.Certificates))
+		for _, certificate := range c.config.Certificates {
+			clientCertificates = append(clientCertificates, tls.Certificate{
+				Certificate: certificate.Certificate,
+				PrivateKey:  certificate.PrivateKey,
+				Leaf:        certificate.Leaf,
+			})
+		}
+		// 与 newSTDClient 相同，用 GetClientCertificate 而不是 Certificates：
+		// QUIC 的 Chrome 指纹握手会把 Certificates 当作服务端字段拒绝。
+		tlsConfig.GetClientCertificate = selectClientCertificate(clientCertificates)
+	}
+	// uTLS 用 InsecureServerNameToVerify 校验另一个名字，标准库没有对应字段：
+	// 与 newSTDClient 相同，跳过内置校验，由 SetServerName 装上的 VerifyPeerCertificate 校验。
+	config := &STDClientConfig{
+		ctx:                   c.ctx,
+		config:                tlsConfig,
+		serverName:            c.serverName,
+		certificateServerName: c.certificateServerName,
+		disableSNI:            c.disableSNI,
+		verifyServerName:      c.verifyServerName,
+		certificatePinSHA256:  append([]byte(nil), c.certificatePinSHA256...),
+		handshakeTimeout:      c.handshakeTimeout,
+	}
+	config.SetServerName(c.serverName)
+	return config
+}
+
+func (c *UTLSClientConfig) Client(conn net.Conn) (Conn, error) {
+	if c.fragment || c.recordFragment {
+		conn = tf.NewConn(conn, c.ctx, c.fragment, c.recordFragment, c.fragmentFallbackDelay)
+	}
+	conn, err := applyTLSSpoof(conn, c.spoof, c.spoofMethod)
+	if err != nil {
+		return nil, err
+	}
+	return &utlsALPNWrapper{utlsConnWrapper{utls.UClient(conn, c.config.Clone(), c.id)}, c.config.NextProtos}, nil
+}
+
+func (c *UTLSClientConfig) SetSessionIDGenerator(generator func(clientHello []byte, sessionID []byte) error) {
+	c.config.SessionIDGenerator = generator
+}
+
+func (c *UTLSClientConfig) Clone() Config {
+	cloned := &UTLSClientConfig{
+		ctx:                   c.ctx,
+		config:                c.config.Clone(),
+		serverName:            c.serverName,
+		certificateServerName: c.certificateServerName,
+		disableSNI:            c.disableSNI,
+		verifyServerName:      c.verifyServerName,
+		certificatePinSHA256:  append([]byte(nil), c.certificatePinSHA256...),
+		handshakeTimeout:      c.handshakeTimeout,
+		id:                    c.id,
+		fragment:              c.fragment,
+		fragmentFallbackDelay: c.fragmentFallbackDelay,
+		recordFragment:        c.recordFragment,
+		spoof:                 c.spoof,
+		spoofMethod:           c.spoofMethod,
+	}
+	cloned.SetServerName(cloned.serverName)
+	return cloned
+}
+
+func (c *UTLSClientConfig) ECHConfigList() []byte {
+	return c.config.EncryptedClientHelloConfigList
+}
+
+func (c *UTLSClientConfig) SetECHConfigList(EncryptedClientHelloConfigList []byte) {
+	c.config.EncryptedClientHelloConfigList = EncryptedClientHelloConfigList
+}
+
+type utlsConnWrapper struct {
+	*utls.UConn
+}
+
+func (c *utlsConnWrapper) ConnectionState() tls.ConnectionState {
+	state := c.Conn.ConnectionState()
+	//nolint:staticcheck
+	return tls.ConnectionState{
+		Version:                     state.Version,
+		HandshakeComplete:           state.HandshakeComplete,
+		DidResume:                   state.DidResume,
+		CipherSuite:                 state.CipherSuite,
+		NegotiatedProtocol:          state.NegotiatedProtocol,
+		NegotiatedProtocolIsMutual:  state.NegotiatedProtocolIsMutual,
+		ServerName:                  state.ServerName,
+		PeerCertificates:            state.PeerCertificates,
+		VerifiedChains:              state.VerifiedChains,
+		SignedCertificateTimestamps: state.SignedCertificateTimestamps,
+		OCSPResponse:                state.OCSPResponse,
+		TLSUnique:                   state.TLSUnique,
+	}
+}
+
+func (c *utlsConnWrapper) HandshakeContext(ctx context.Context) error {
+	err := c.UConn.HandshakeContext(ctx)
+	if echErr, ok := errors.AsType[*utls.ECHRejectionError](err); ok {
+		return &tls.ECHRejectionError{RetryConfigList: echErr.RetryConfigList}
+	}
+	return err
+}
+
+func (c *utlsConnWrapper) Upstream() any {
+	return c.UConn
+}
+
+func (c *utlsConnWrapper) ReaderReplaceable() bool {
+	return true
+}
+
+func (c *utlsConnWrapper) WriterReplaceable() bool {
+	return true
+}
+
+type utlsALPNWrapper struct {
+	utlsConnWrapper
+	nextProtocols []string
+}
+
+func (c *utlsALPNWrapper) HandshakeContext(ctx context.Context) error {
+	if len(c.nextProtocols) > 0 {
+		err := c.BuildHandshakeState()
+		if err != nil {
+			return err
+		}
+		c.Extensions = common.Filter(c.Extensions, func(extension utls.TLSExtension) bool {
+			switch extension := extension.(type) {
+			case *utls.ALPNExtension:
+				extension.AlpnProtocols = c.nextProtocols
+			case *utls.ApplicationSettingsExtension:
+				extension.SupportedProtocols = common.Filter(extension.SupportedProtocols, func(protocol string) bool {
+					return slices.Contains(c.nextProtocols, protocol)
+				})
+				return len(extension.SupportedProtocols) > 0
+			case *utls.ApplicationSettingsExtensionNew:
+				extension.SupportedProtocols = common.Filter(extension.SupportedProtocols, func(protocol string) bool {
+					return slices.Contains(c.nextProtocols, protocol)
+				})
+				return len(extension.SupportedProtocols) > 0
+			}
+			return true
+		})
+		err = c.BuildHandshakeState()
+		if err != nil {
+			return err
+		}
+	}
+	return c.utlsConnWrapper.HandshakeContext(ctx)
+}
+
+func NewUTLSClient(ctx context.Context, logger logger.ContextLogger, serverAddress string, options option.OutboundTLSOptions) (Config, error) {
+	return newUTLSClient(ctx, logger, serverAddress, options, false, nil, false)
+}
+
+func newUTLSClient(ctx context.Context, logger logger.ContextLogger, serverAddress string, options option.OutboundTLSOptions, allowEmptyServerName bool, domainResolver *option.DomainResolveOptions, directResolver bool) (Config, error) {
+	certificatePin, err := parseCertificatePinSHA256(options)
+	if err != nil {
+		return nil, err
+	}
+	var serverName string
+	if options.ServerName != "" {
+		serverName = options.ServerName
+	} else if serverAddress != "" {
+		serverName = serverAddress
+	}
+	verificationServerName := options.CertificateServerName
+	if verificationServerName == "" {
+		verificationServerName = serverName
+	}
+	if verificationServerName == "" && !options.Insecure && !allowEmptyServerName {
+		return nil, errMissingServerName
+	}
+
+	var tlsConfig utls.Config
+	tlsConfig.Time = ntp.TimeFuncFromContext(ctx)
+	tlsConfig.RootCAs = adapter.RootPoolFromContext(ctx)
+	if options.Insecure {
+		tlsConfig.InsecureSkipVerify = options.Insecure
+	} else if options.DisableSNI || options.CertificateServerName != "" {
+		if options.Reality != nil && options.Reality.Enabled {
+			if options.DisableSNI {
+				return nil, E.New("disable_sni is unsupported in reality")
+			}
+		}
+	}
+	if len(certificatePin) > 0 {
+		tlsConfig.InsecureSkipVerify = true
+	} else if len(options.CertificateSHA256) > 0 || len(options.CertificatePublicKeySHA256) > 0 {
+		if len(options.Certificate) > 0 || options.CertificatePath != "" {
+			return nil, E.New("certificate_sha256 or certificate_public_key_sha256 is conflict with certificate or certificate_path")
+		}
+		tlsConfig.InsecureSkipVerify = true
+		tlsConfig.VerifyPeerCertificate = func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
+			return VerifyPinnedCertificate(options.CertificateSHA256, options.CertificatePublicKeySHA256, rawCerts)
+		}
+	}
+	if len(options.ALPN) > 0 {
+		tlsConfig.NextProtos = options.ALPN
+	}
+	if options.MinVersion != "" {
+		minVersion, err := ParseTLSVersion(options.MinVersion)
+		if err != nil {
+			return nil, E.Cause(err, "parse min_version")
+		}
+		tlsConfig.MinVersion = minVersion
+	}
+	if options.MaxVersion != "" {
+		maxVersion, err := ParseTLSVersion(options.MaxVersion)
+		if err != nil {
+			return nil, E.Cause(err, "parse max_version")
+		}
+		tlsConfig.MaxVersion = maxVersion
+	}
+	if options.CipherSuites != nil {
+	find:
+		for _, cipherSuite := range options.CipherSuites {
+			for _, tlsCipherSuite := range tls.CipherSuites() {
+				if cipherSuite == tlsCipherSuite.Name {
+					tlsConfig.CipherSuites = append(tlsConfig.CipherSuites, tlsCipherSuite.ID)
+					continue find
+				}
+			}
+			return nil, E.New("unknown cipher_suite: ", cipherSuite)
+		}
+	}
+	var certificate []byte
+	if len(options.Certificate) > 0 {
+		certificate = []byte(strings.Join(options.Certificate, "\n"))
+	} else if options.CertificatePath != "" {
+		content, err := filemanager.ReadFile(ctx, options.CertificatePath)
+		if err != nil {
+			return nil, E.Cause(err, "read certificate")
+		}
+		certificate = content
+	}
+	if len(certificate) > 0 {
+		certPool := x509.NewCertPool()
+		if !certPool.AppendCertsFromPEM(certificate) {
+			return nil, E.New("failed to parse certificate:\n\n", string(certificate))
+		}
+		tlsConfig.RootCAs = certPool
+	}
+	var clientCertificate []byte
+	if len(options.ClientCertificate) > 0 {
+		clientCertificate = []byte(strings.Join(options.ClientCertificate, "\n"))
+	} else if options.ClientCertificatePath != "" {
+		content, err := filemanager.ReadFile(ctx, options.ClientCertificatePath)
+		if err != nil {
+			return nil, E.Cause(err, "read client certificate")
+		}
+		clientCertificate = content
+	}
+	var clientKey []byte
+	if len(options.ClientKey) > 0 {
+		clientKey = []byte(strings.Join(options.ClientKey, "\n"))
+	} else if options.ClientKeyPath != "" {
+		content, err := filemanager.ReadFile(ctx, options.ClientKeyPath)
+		if err != nil {
+			return nil, E.Cause(err, "read client key")
+		}
+		clientKey = content
+	}
+	if len(clientCertificate) > 0 && len(clientKey) > 0 {
+		keyPair, err := utls.X509KeyPair(clientCertificate, clientKey)
+		if err != nil {
+			return nil, E.Cause(err, "parse client x509 key pair")
+		}
+		tlsConfig.Certificates = []utls.Certificate{keyPair}
+	} else if len(clientCertificate) > 0 || len(clientKey) > 0 {
+		return nil, E.New("client certificate and client key must be provided together")
+	}
+	var handshakeTimeout time.Duration
+	if options.HandshakeTimeout > 0 {
+		handshakeTimeout = options.HandshakeTimeout.Build()
+	} else {
+		handshakeTimeout = C.TCPTimeout
+	}
+	spoof, spoofMethod, err := parseTLSSpoofOptions(serverName, options)
+	if err != nil {
+		return nil, err
+	}
+	id, err := utlsid.ClientHelloID(options.UTLS.Fingerprint)
+	if err != nil {
+		return nil, err
+	}
+	var config Config = &UTLSClientConfig{
+		ctx:                   ctx,
+		config:                &tlsConfig,
+		serverName:            serverName,
+		certificateServerName: options.CertificateServerName,
+		disableSNI:            options.DisableSNI,
+		verifyServerName:      (options.DisableSNI || options.CertificateServerName != "") && !options.Insecure && len(certificatePin) == 0 && len(options.CertificateSHA256) == 0 && len(options.CertificatePublicKeySHA256) == 0,
+		certificatePinSHA256:  certificatePin,
+		handshakeTimeout:      handshakeTimeout,
+		id:                    id,
+		fragment:              options.Fragment,
+		fragmentFallbackDelay: time.Duration(options.FragmentFallbackDelay),
+		recordFragment:        options.RecordFragment,
+		spoof:                 spoof,
+		spoofMethod:           spoofMethod,
+	}
+	config.SetServerName(serverName)
+	if options.ECH != nil && options.ECH.Enabled {
+		if options.Reality != nil && options.Reality.Enabled {
+			return nil, E.New("Reality is conflict with ECH")
+		}
+		config, err = parseECHClientConfig(ctx, config.(ECHCapableConfig), options, domainResolver, directResolver)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if (options.KernelRx || options.KernelTx) && !common.PtrValueOrDefault(options.Reality).Enabled {
+		if !C.IsLinux {
+			return nil, E.New("kTLS is only supported on Linux")
+		}
+		config = &KTLSClientConfig{
+			Config:   config,
+			logger:   logger,
+			kernelTx: options.KernelTx,
+			kernelRx: options.KernelRx,
+		}
+	}
+	return config, nil
+}

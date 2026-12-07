@@ -1,0 +1,98 @@
+name: docs
+
+on:
+  push:
+    branches:
+      - xiaobaf14g-testing
+    paths:
+      - 'docs-site/**'
+      - 'docs/**'
+      - 'docs-hooks/**'
+      - 'mkdocs.yml'
+      - 'mkdocs-pages.yml'
+      - '.github/workflows/docs.yml'
+  workflow_dispatch:
+
+permissions:
+  # contents:write is required for configure-pages `enablement: true` to
+  # turn Pages on for the first run without manual settings toggling.
+  # Once Pages is enabled we could downgrade to contents:read, but keeping
+  # write is harmless and survives repos that disable then re-enable Pages.
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: 'pages'
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build documentation sites
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: docs-site
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 1
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: docs-site/package-lock.json
+
+      - name: Install deps
+        run: |
+          # First-run safety: package-lock.json may not exist yet.
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
+          fi
+
+      - name: Build Smart site
+        run: npm run build
+
+      # The full documentation (docs/, MkDocs Material) is served below the
+      # Smart site at /sing-box/docs/. Build it after Astro, which empties
+      # dist/ first.
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Build full documentation
+        working-directory: .
+        run: |
+          pip install "mkdocs-material==9.7.2" "mkdocs-static-i18n==1.2.*"
+          mkdocs build --strict -f mkdocs-pages.yml -d docs-site/dist/docs
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+        with:
+          # enablement=true auto-activates Pages on first run. Requires
+          # contents:write at the workflow level (see `permissions:` above).
+          # On subsequent runs it's a no-op; safe to leave enabled forever.
+          enablement: true
+
+      - name: Upload artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: docs-site/dist
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy
+        id: deployment
+        uses: actions/deploy-pages@v4

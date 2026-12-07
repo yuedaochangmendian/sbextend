@@ -1,0 +1,250 @@
+package trafficcontrol
+
+import (
+	"context"
+	"net"
+	"slices"
+	"sync/atomic"
+	"time"
+
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-tun"
+	"github.com/sagernet/sing/common"
+	"github.com/sagernet/sing/common/bufio"
+	N "github.com/sagernet/sing/common/network"
+
+	"github.com/gofrs/uuid/v5"
+)
+
+type TrackerMetadata struct {
+	ID           uuid.UUID
+	Metadata     adapter.InboundContext
+	CreatedAt    time.Time
+	ClosedAt     time.Time
+	Upload       *atomic.Int64
+	Download     *atomic.Int64
+	Chain        []string
+	Rule         adapter.Rule
+	Outbound     string
+	OutboundType string
+	// DialTrace completes Chain for connections routed to a group that
+	// picks its member while dialing (Smart, URLTest); nil otherwise.
+	DialTrace *adapter.OutboundDialTrace
+}
+
+type Tracker interface {
+	Metadata() *TrackerMetadata
+	Close() error
+}
+
+func (t TrackerMetadata) ConnectionDomain() string {
+	if t.Metadata.Destination.Fqdn != "" {
+		return t.Metadata.Destination.Fqdn
+	} else if t.Metadata.SniffHost != "" {
+		return t.Metadata.SniffHost
+	}
+	return t.Metadata.Domain
+}
+
+// ResolvedOutboundChain returns the outbound chain in route order, extended
+// with the members dial-through groups actually dialed.
+func (t *TrackerMetadata) ResolvedOutboundChain() []adapter.Outbound {
+	return t.DialTrace.Resolve(t.Metadata.OutboundChain)
+}
+
+// ResolvedChain is Chain (final outbound first) extended with the members
+// dial-through groups actually dialed, so it ends at the real node.
+func (t *TrackerMetadata) ResolvedChain() []string {
+	resolved := t.ResolvedOutboundChain()
+	if len(resolved) == len(t.Metadata.OutboundChain) {
+		return t.Chain
+	}
+	chain := common.Map(resolved, adapter.Outbound.Tag)
+	slices.Reverse(chain)
+	return chain
+}
+
+// ResolvedOutbound returns the tag and type of the outbound that actually
+// carries the connection, looking through dial-through groups.
+func (t *TrackerMetadata) ResolvedOutbound() (string, string) {
+	resolved := t.ResolvedOutboundChain()
+	if len(resolved) == len(t.Metadata.OutboundChain) {
+		return t.Outbound, t.OutboundType
+	}
+	outbound := resolved[len(resolved)-1]
+	return outbound.Tag(), outbound.Type()
+}
+
+func (m *Manager) RoutedConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, matchedRule adapter.Rule, matchOutbound adapter.Outbound) net.Conn {
+	upload := new(atomic.Int64)
+	download := new(atomic.Int64)
+	trackerMetadata := m.newTrackerMetadata(ctx, metadata, matchedRule, matchOutbound, upload, download)
+	trafficCounters := m.trafficCounters(trackerMetadata)
+	uploadCounters := []*atomic.Int64{upload}
+	downloadCounters := []*atomic.Int64{download}
+	if trafficCounters != nil {
+		uploadCounters = append(uploadCounters, &trafficCounters.UploadBytes)
+		downloadCounters = append(downloadCounters, &trafficCounters.DownloadBytes)
+	}
+	tracker := &connTracker{
+		ExtendedConn: bufio.NewInt64CounterConn(conn, uploadCounters, downloadCounters),
+		metadata:     trackerMetadata,
+		manager:      m,
+	}
+	m.join(tracker)
+	return tracker
+}
+
+func (m *Manager) RoutedPacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, matchedRule adapter.Rule, matchOutbound adapter.Outbound) N.PacketConn {
+	upload := new(atomic.Int64)
+	download := new(atomic.Int64)
+	trackerMetadata := m.newTrackerMetadata(ctx, metadata, matchedRule, matchOutbound, upload, download)
+	trafficCounters := m.trafficCounters(trackerMetadata)
+	uploadCounters := []*atomic.Int64{upload}
+	downloadCounters := []*atomic.Int64{download}
+	if trafficCounters != nil {
+		uploadCounters = append(uploadCounters, &trafficCounters.UploadBytes)
+		downloadCounters = append(downloadCounters, &trafficCounters.DownloadBytes)
+	}
+	tracker := &packetConnTracker{
+		PacketConn: bufio.NewInt64CounterPacketConn(conn, uploadCounters, nil, downloadCounters, nil),
+		metadata:   trackerMetadata,
+		manager:    m,
+	}
+	m.join(tracker)
+	return tracker
+}
+
+func (m *Manager) RoutedFlow(ctx context.Context, metadata adapter.InboundContext, matchedRule adapter.Rule, matchOutbound adapter.Outbound) tun.FlowTracker {
+	trackerMetadata := m.newTrackerMetadata(ctx, metadata, matchedRule, matchOutbound, new(atomic.Int64), new(atomic.Int64))
+	return &flowTracker{
+		metadata:        trackerMetadata,
+		manager:         m,
+		trafficCounters: m.trafficCounters(trackerMetadata),
+	}
+}
+
+func (m *Manager) newTrackerMetadata(ctx context.Context, metadata adapter.InboundContext, matchedRule adapter.Rule, matchOutbound adapter.Outbound, upload *atomic.Int64, download *atomic.Int64) TrackerMetadata {
+	id, _ := uuid.NewV4()
+	chain := common.Map(metadata.OutboundChain, adapter.Outbound.Tag)
+	slices.Reverse(chain)
+	outbound := metadata.OutboundChain[len(metadata.OutboundChain)-1]
+	return TrackerMetadata{
+		ID:           id,
+		Metadata:     metadata,
+		CreatedAt:    time.Now(),
+		Upload:       upload,
+		Download:     download,
+		Chain:        chain,
+		Rule:         matchedRule,
+		Outbound:     outbound.Tag(),
+		OutboundType: outbound.Type(),
+		DialTrace:    adapter.OutboundDialTraceFromContext(ctx),
+	}
+}
+
+type connTracker struct {
+	N.ExtendedConn
+	metadata TrackerMetadata
+	manager  *Manager
+}
+
+func (t *connTracker) Metadata() *TrackerMetadata {
+	return &t.metadata
+}
+
+func (t *connTracker) Close() error {
+	t.manager.leave(t)
+	return t.ExtendedConn.Close()
+}
+
+func (t *connTracker) Upstream() any {
+	return t.ExtendedConn
+}
+
+func (t *connTracker) ReaderReplaceable() bool {
+	return true
+}
+
+func (t *connTracker) WriterReplaceable() bool {
+	return true
+}
+
+var (
+	_ Tracker         = (*flowTracker)(nil)
+	_ tun.FlowTracker = (*flowTracker)(nil)
+)
+
+type flowTracker struct {
+	metadata        TrackerMetadata
+	manager         *Manager
+	handle          tun.FlowHandle
+	trafficCounters *TrafficCounters
+}
+
+func (t *flowTracker) Metadata() *TrackerMetadata {
+	return &t.metadata
+}
+
+func (t *flowTracker) AttachFlow(handle tun.FlowHandle) {
+	t.handle = handle
+	t.manager.join(t)
+}
+
+func (t *flowTracker) CountForward(n int) {
+	t.metadata.Upload.Add(int64(n))
+	if t.trafficCounters != nil {
+		t.trafficCounters.UploadBytes.Add(int64(n))
+	}
+}
+
+func (t *flowTracker) CountReverse(n int) {
+	t.metadata.Download.Add(int64(n))
+	if t.trafficCounters != nil {
+		t.trafficCounters.DownloadBytes.Add(int64(n))
+	}
+}
+
+func (t *flowTracker) FlowEstablished() {
+}
+
+func (t *flowTracker) CloseFlow(reason tun.FlowCloseReason) {
+	t.manager.leave(t)
+}
+
+func (t *flowTracker) Close() error {
+	handle := t.handle
+	if handle != nil {
+		handle.CloseFlow()
+	} else {
+		t.manager.leave(t)
+	}
+	return nil
+}
+
+type packetConnTracker struct {
+	N.PacketConn
+	metadata TrackerMetadata
+	manager  *Manager
+}
+
+func (t *packetConnTracker) Metadata() *TrackerMetadata {
+	return &t.metadata
+}
+
+func (t *packetConnTracker) Close() error {
+	t.manager.leave(t)
+	return t.PacketConn.Close()
+}
+
+func (t *packetConnTracker) Upstream() any {
+	return t.PacketConn
+}
+
+func (t *packetConnTracker) ReaderReplaceable() bool {
+	return true
+}
+
+func (t *packetConnTracker) WriterReplaceable() bool {
+	return true
+}

@@ -1,0 +1,326 @@
+package group
+
+import (
+	"context"
+	"io"
+	"net"
+	"slices"
+	"sync"
+
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/outbound"
+	"github.com/sagernet/sing-box/common/interrupt"
+	"github.com/sagernet/sing-box/common/urltest"
+	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/common"
+	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/sagernet/sing/common/logger"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/service"
+)
+
+func RegisterSelector(registry *outbound.Registry) {
+	outbound.Register[option.SelectorOutboundOptions](registry, C.TypeSelector, NewSelector)
+}
+
+var (
+	_ adapter.PreMatchOutboundGroup = (*Selector)(nil)
+	_ adapter.Referrer              = (*Selector)(nil)
+)
+
+type Selector struct {
+	outbound.Adapter
+	ctx                          context.Context
+	outbound                     adapter.OutboundManager
+	logger                       logger.ContextLogger
+	tags                         []string
+	defaultTag                   string
+	outbounds                    map[string]adapter.Outbound
+	selected                     common.TypedValue[adapter.Outbound]
+	history                      *urltest.HistoryStorage
+	interruptGroup               *interrupt.Group
+	interruptExternalConnections bool
+	stateAccess                  sync.RWMutex
+	providerAccess               sync.Mutex
+
+	provider       adapter.ProviderManager
+	providers      map[string]adapter.Provider
+	outboundsCache map[string][]adapter.Outbound
+
+	providerTags    []string
+	filter          *memberFilter
+	useAllProviders bool
+
+	hidden bool
+	icon   string
+}
+
+func NewSelector(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.SelectorOutboundOptions) (adapter.Outbound, error) {
+	filter, err := newMemberFilter(ctx, options.GroupCommonOption)
+	if err != nil {
+		return nil, err
+	}
+	outbound := &Selector{
+		Adapter:                      outbound.NewAdapter(C.TypeSelector, tag, []string{N.NetworkTCP, N.NetworkUDP}, options.Outbounds),
+		ctx:                          ctx,
+		outbound:                     service.FromContext[adapter.OutboundManager](ctx),
+		logger:                       logger,
+		tags:                         options.Outbounds,
+		defaultTag:                   options.Default,
+		outbounds:                    make(map[string]adapter.Outbound),
+		history:                      service.PtrFromContext[urltest.HistoryStorage](ctx),
+		interruptGroup:               interrupt.NewGroup(),
+		interruptExternalConnections: options.InterruptExistConnections,
+
+		provider:       service.FromContext[adapter.ProviderManager](ctx),
+		providers:      make(map[string]adapter.Provider),
+		outboundsCache: make(map[string][]adapter.Outbound),
+
+		providerTags:    options.Providers,
+		filter:          filter,
+		useAllProviders: options.UseAllProviders,
+		hidden:          options.Hidden,
+		icon:            options.Icon,
+	}
+	tagSet := make(map[string]struct{}, len(outbound.tags))
+	for _, tag := range outbound.tags {
+		_, loaded := tagSet[tag]
+		if loaded {
+			return nil, E.New("duplicate tag: ", tag)
+		}
+		tagSet[tag] = struct{}{}
+	}
+	return outbound, nil
+}
+
+// Hidden / Icon expose the dashboard hints from option.GroupCommonOption.
+// See adapter.OutboundGroup interface for the semantic contract.
+func (s *Selector) Hidden() bool { return s.hidden }
+func (s *Selector) Icon() string { return s.icon }
+
+func (s *Selector) Network() []string {
+	selected := s.selected.Load()
+	if selected == nil {
+		return []string{N.NetworkTCP, N.NetworkUDP}
+	}
+	return selected.Network()
+}
+
+func (s *Selector) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+	if stage != adapter.StartStateStart {
+		return nil
+	}
+	s.providerAccess.Lock()
+	defer s.providerAccess.Unlock()
+	if s.useAllProviders {
+		var providerTags []string
+		for _, provider := range s.provider.Providers() {
+			providerTags = append(providerTags, provider.Tag())
+			s.providers[provider.Tag()] = provider
+		}
+		s.providerTags = providerTags
+	} else {
+		for i, tag := range s.providerTags {
+			provider, loaded := s.provider.Get(tag)
+			if !loaded {
+				return E.New("outbound provider ", i, " not found: ", tag)
+			}
+			s.providers[tag] = provider
+		}
+	}
+	tags := slices.Clone(s.Dependencies())
+	if len(tags)+len(s.providerTags) == 0 {
+		return E.New("missing outbound and provider tags")
+	}
+	outboundByTag := make(map[string]adapter.Outbound, len(tags))
+	for i, tag := range tags {
+		detour, loaded := s.outbound.Outbound(tag)
+		if !loaded {
+			return E.New("outbound ", i, " not found: ", tag)
+		}
+		outboundByTag[tag] = detour
+	}
+	if len(tags) == 0 {
+		detour, loaded := s.outbound.Outbound("Compatible")
+		if !loaded {
+			return E.New("fallback outbound not found: Compatible")
+		}
+		tags = append(tags, detour.Tag())
+		outboundByTag[detour.Tag()] = detour
+	}
+	selected, err := s.outboundSelect(outboundByTag, tags)
+	if err != nil {
+		return err
+	}
+	s.stateAccess.Lock()
+	s.tags, s.outbounds = tags, outboundByTag
+	s.selected.Store(selected)
+	s.stateAccess.Unlock()
+	for _, providerTag := range s.providerTags {
+		s.providers[providerTag].RegisterCallback(s.onProviderUpdated)
+	}
+	return nil
+}
+
+func (s *Selector) All() []string {
+	s.stateAccess.RLock()
+	defer s.stateAccess.RUnlock()
+	return slices.Clone(s.tags)
+}
+
+func (s *Selector) Selected(network string) adapter.Outbound {
+	return s.selected.Load()
+}
+
+func (s *Selector) AttachConnection(closer io.Closer) func() {
+	return s.interruptGroup.Add(closer, true)
+}
+
+func (s *Selector) References() ([]string, []string) {
+	selected := s.selected.Load()
+	if selected == nil {
+		tags := s.All()
+		if len(tags) == 0 {
+			return nil, nil
+		}
+		return tags[:1], nil
+	}
+	return []string{selected.Tag()}, nil
+}
+
+func (s *Selector) SelectPreMatchOutbound(metadata *adapter.InboundContext, selectOutbound func(adapter.Outbound) (adapter.Outbound, adapter.PreMatchAction)) (adapter.Outbound, adapter.PreMatchAction) {
+	return selectOutbound(s.selected.Load())
+}
+
+func (s *Selector) SelectOutbound(tag string) bool {
+	s.providerAccess.Lock()
+	s.stateAccess.RLock()
+	detour, loaded := s.outbounds[tag]
+	s.stateAccess.RUnlock()
+	if !loaded {
+		s.providerAccess.Unlock()
+		return false
+	}
+	if s.selected.Swap(detour) == detour {
+		s.providerAccess.Unlock()
+		return true
+	}
+	if s.Tag() != "" {
+		cacheFile := service.FromContext[adapter.CacheFile](s.ctx)
+		if cacheFile != nil {
+			err := cacheFile.StoreSelected(s.Tag(), tag)
+			if err != nil {
+				s.logger.Error("store selected: ", err)
+			}
+		}
+	}
+	s.providerAccess.Unlock()
+	s.interruptGroup.Interrupt(s.interruptExternalConnections)
+	if s.history != nil {
+		s.history.NotifyUpdated()
+	}
+	return true
+}
+
+func (s *Selector) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	selected := s.selected.Load()
+	conn, err := selected.DialContext(ctx, network, destination)
+	if err != nil {
+		return nil, err
+	}
+	adapter.RecordGroupDial(ctx, s.Tag(), selected)
+	return s.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx), interrupt.IsResourceDownloadFromContext(ctx)), nil
+}
+
+func (s *Selector) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	selected := s.selected.Load()
+	conn, err := selected.ListenPacket(ctx, destination)
+	if err != nil {
+		return nil, err
+	}
+	adapter.RecordGroupDial(ctx, s.Tag(), selected)
+	return s.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx), interrupt.IsResourceDownloadFromContext(ctx)), nil
+}
+
+func RealTag(detour adapter.Outbound, network string) string {
+	for {
+		if _, isLoadBalance := detour.(adapter.LoadBalanceGroup); isLoadBalance {
+			return detour.Tag()
+		}
+		group, isGroup := detour.(adapter.OutboundGroup)
+		if !isGroup {
+			return detour.Tag()
+		}
+		detour = group.Selected(network)
+		if detour == nil {
+			return ""
+		}
+	}
+}
+
+func (s *Selector) onProviderUpdated(tag string) error {
+	s.providerAccess.Lock()
+	tags, outbounds, outboundsCache, err := collectProviderOutbounds(
+		tag,
+		s.Dependencies(),
+		s.outbound,
+		s.providers,
+		s.providerTags,
+		s.outboundsCache,
+		s.filter,
+	)
+	if err != nil {
+		s.providerAccess.Unlock()
+		return E.Cause(err, s.Tag())
+	}
+	outboundByTag := make(map[string]adapter.Outbound, len(outbounds))
+	for _, detour := range outbounds {
+		outboundByTag[detour.Tag()] = detour
+	}
+	s.stateAccess.Lock()
+	detour, err := s.outboundSelect(outboundByTag, tags)
+	if err != nil {
+		s.stateAccess.Unlock()
+		s.providerAccess.Unlock()
+		return err
+	}
+	s.tags, s.outbounds, s.outboundsCache = tags, outboundByTag, outboundsCache
+	previous := s.selected.Swap(detour)
+	s.stateAccess.Unlock()
+	s.providerAccess.Unlock()
+	if previous != detour {
+		s.interruptGroup.Interrupt(s.interruptExternalConnections)
+		if s.history != nil {
+			s.history.NotifyUpdated()
+		}
+	}
+	return nil
+}
+
+func (s *Selector) outboundSelect(outbounds map[string]adapter.Outbound, tags []string) (adapter.Outbound, error) {
+	if s.Tag() != "" {
+		cacheFile := service.FromContext[adapter.CacheFile](s.ctx)
+		if cacheFile != nil {
+			selected := cacheFile.LoadSelected(s.Tag())
+			if selected != "" {
+				detour, loaded := outbounds[selected]
+				if loaded {
+					return detour, nil
+				}
+			}
+		}
+	}
+
+	if s.defaultTag != "" {
+		detour, loaded := outbounds[s.defaultTag]
+		if !loaded {
+			return nil, E.New("default outbound not found: ", s.defaultTag)
+		}
+		return detour, nil
+	}
+
+	return outbounds[tags[0]], nil
+}
